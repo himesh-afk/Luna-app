@@ -1571,3 +1571,27 @@ button { cursor: pointer; border: none; background: none; }
   color: var(--luna-violet);
   transform: translateY(-1px);
 }
+/* Keep Voice Room stage rich dark Celestial Midnight in both themes */
+.vr-shell {
+  --luna-bg: #070612;
+  --luna-surface: rgba(20, 17, 42, 0.84);
+  --luna-elevated: rgba(28, 23, 58, 0.96);
+  --luna-glass: rgba(255, 255, 255, 0.08);
+  --luna-border: rgba(167, 139, 250, 0.28);
+  --luna-border-strong: rgba(167, 139, 250, 0.55);
+  --luna-text: #f8fafc;
+  --luna-text-muted: #b4b6d6;
+  background: #070612;
+  color: #f8fafc;
+}
+
+.vr-empty-core {
+  background: rgba(30, 24, 66, 0.78);
+  color: #c4b5fd;
+  border: 1px dashed rgba(167, 139, 250, 0.35);
+}
+
+.vr-welcome-pill {
+  background: rgba(139, 92, 246, 0.22);
+  color: #ede9fe;
+}
