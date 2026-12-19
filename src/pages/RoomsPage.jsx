@@ -1,200 +1,360 @@
-import React, { useEffect, useState } from 'react';
-import { supabase, isStaffRole } from '../lib/supabase.js';
+import React, { useEffect, useState, useMemo, useCallback } from 'react';
+import {
+  Search,
+  Plus,
+  Lock,
+  Users,
+  Radio,
+  Heart,
+  Gavel,
+  Youtube,
+  Gamepad2,
+  X,
+  Sparkles,
+} from 'lucide-react';
+import { supabase } from '../lib/supabase.js';
 
-export default function RoomsPage({ profile, onToast }) {
+const LOBBY_TABS = ['Related', 'All', 'Popular'];
+const CATEGORY_CHIPS = ['All', 'Friends', 'Music', 'Video', 'Games', 'Chats'];
+const ROOM_TAGS = ['Friends', 'Music', 'Game', 'Chats'];
+
+const CREATE_MODES = [
+  { id: 'normal', label: 'Normal', icon: Radio, color: '#38BDF8' },
+  { id: 'acquaint', label: 'Acquaint', icon: Heart, color: '#F472B6' },
+  { id: 'auction', label: 'Auction', icon: Gavel, color: '#FACC15' },
+  { id: 'video', label: 'Video', icon: Youtube, color: '#EF4444' },
+  { id: 'games', label: 'Games', icon: Gamepad2, color: '#A78BFA', isNew: true },
+];
+
+export default function RoomsPage({ profile, onEnterRoom, onToast }) {
   const [rooms, setRooms] = useState([]);
-  const [activeRoom, setActiveRoom] = useState(null);
-  const [seats, setSeats] = useState([]);
-  const [messages, setMessages] = useState([]);
-  const [chatText, setChatText] = useState('');
+  const [seatCounts, setSeatCounts] = useState({});
+  const [hostsMap, setHostsMap] = useState({});
+  const [loading, setLoading] = useState(true);
+
+  // Lobby filters
+  const [lobbyTab, setLobbyTab] = useState('All');
+  const [category, setCategory] = useState('All');
+  const [showSearch, setShowSearch] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  // Create Voice Room modal state
+  const [showCreate, setShowCreate] = useState(false);
+  const [newTitle, setNewTitle] = useState('');
+  const [newMode, setNewMode] = useState('normal');
+  const [newTag, setNewTag] = useState('Friends');
+  const [newLocked, setNewLocked] = useState(false);
   const [creating, setCreating] = useState(false);
-  const [newName, setNewName] = useState('');
-  const [newDesc, setNewDesc] = useState('');
-  const [newCat, setNewCat] = useState('Parties');
 
-  async function loadRooms() {
-    const { data } = await supabase.from('rooms').select('*').order('created_at', { ascending: false }).limit(30);
-    if (data) setRooms(data);
-  }
+  const loadRooms = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [roomsRes, seatsRes] = await Promise.all([
+        supabase.from('rooms').select('*').order('created_at', { ascending: false }).limit(40),
+        supabase.from('room_seats').select('room_id, user_id').not('user_id', 'is', null),
+      ]);
 
-  useEffect(() => { loadRooms(); }, []);
+      const list = roomsRes.data || [];
+      setRooms(list);
+
+      const counts = {};
+      (seatsRes.data || []).forEach((s) => {
+        counts[s.room_id] = (counts[s.room_id] || 0) + 1;
+      });
+      setSeatCounts(counts);
+
+      const hostIds = [...new Set(list.map((r) => r.host_id || r.owner_id || r.created_by).filter(Boolean))];
+      if (hostIds.length) {
+        const { data: hostProfiles } = await supabase
+          .from('profiles')
+          .select('id, display_name, avatar_url, level')
+          .in('id', hostIds);
+        if (hostProfiles) {
+          const map = {};
+          hostProfiles.forEach((p) => {
+            map[p.id] = p;
+          });
+          setHostsMap(map);
+        }
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    if (!activeRoom) return;
-    let alive = true;
+    loadRooms();
+  }, [loadRooms]);
 
-    async function loadRoomData() {
-      const [{ data: sData }, { data: mData }] = await Promise.all([
-        supabase.from('room_seats').select('*, profiles(display_name, avatar_emoji, avatar_url)').eq('room_id', activeRoom.id).order('seat_index'),
-        supabase.from('room_messages').select('*').eq('room_id', activeRoom.id).order('created_at', { ascending: false }).limit(50)
-      ]);
-      if (!alive) return;
-      setSeats(sData || []);
-      setMessages((mData || []).reverse());
+  const handleCreateRoom = async (e) => {
+    e.preventDefault();
+    const title = newTitle.trim();
+    if (!title) {
+      onToast?.('Enter a room title first');
+      return;
+    }
+    setCreating(true);
+    try {
+      const { data, error } = await supabase
+        .from('rooms')
+        .insert({
+          title,
+          host_id: profile.id,
+          room_mode: newMode,
+          room_tag: newTag,
+          is_password_protected: newLocked,
+        })
+        .select('*')
+        .single();
+
+      if (error) {
+        onToast?.(error.message);
+        return;
+      }
+
+      setShowCreate(false);
+      setNewTitle('');
+      onToast?.(`Created "${data.title}"!`);
+      loadRooms();
+      onEnterRoom?.(data);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const visibleRooms = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    let list = [...rooms];
+
+    if (lobbyTab === 'Related') {
+      list = list.filter((r) => (r.host_id || r.owner_id) === profile.id || (seatCounts[r.id] || 0) > 0);
+    } else if (lobbyTab === 'Popular') {
+      list.sort((a, b) => (seatCounts[b.id] || 0) - (seatCounts[a.id] || 0));
     }
 
-    loadRoomData();
-
-    const ch = supabase.channel(`room-db:${activeRoom.id}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'room_seats', filter: `room_id=eq.${activeRoom.id}` }, () => loadRoomData())
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'room_messages', filter: `room_id=eq.${activeRoom.id}` }, ({ new: msg }) => {
-        setMessages(prev => prev.some(x => x.id === msg.id) ? prev : [...prev, msg]);
-      })
-      .subscribe();
-
-    return () => { alive = false; supabase.removeChannel(ch); };
-  }, [activeRoom?.id]);
-
-  async function createRoom(e) {
-    e.preventDefault();
-    if (!newName.trim()) return;
-    const { data, error } = await supabase.from('rooms').insert({
-      name: newName.trim(),
-      description: newDesc.trim(),
-      category: newCat,
-      host_id: profile.id,
-      host_name: profile.display_name
-    }).select().single();
-    if (error) return onToast(error.message);
-    setCreating(false); setNewName(''); setNewDesc('');
-    await loadRooms();
-    setActiveRoom(data);
-  }
-
-  async function seatAction(seatIndex, action) {
-    const { error } = await supabase.rpc('room_seat_action_v2', {
-      p_room_id: activeRoom.id,
-      p_seat_index: seatIndex,
-      p_action: action
+    return list.filter((r) => {
+      const title = (r.title || r.name || '').toLowerCase();
+      const tag = (r.room_tag || r.category || '').toLowerCase();
+      const mode = (r.room_mode || 'normal').toLowerCase();
+      const matchesQ = !q || title.includes(q) || tag.includes(q) || mode.includes(q);
+      const matchesCat =
+        category === 'All' ||
+        tag.includes(category.toLowerCase()) ||
+        mode.includes(category.toLowerCase());
+      return matchesQ && matchesCat;
     });
-    if (error) onToast(error.message);
-  }
+  }, [rooms, lobbyTab, category, searchQuery, profile.id, seatCounts]);
 
-  async function leaveRoom() {
-    const mySeat = seats.find(s => s.user_id === profile.id);
-    if (mySeat) await seatAction(mySeat.seat_index, 'leave');
-    setActiveRoom(null);
-    loadRooms();
-  }
-
-  async function sendRoomMessage(e) {
-    e.preventDefault();
-    const body = chatText.trim();
-    if (!body) return;
-    setChatText('');
-    const { error } = await supabase.from('room_messages').insert({
-      room_id: activeRoom.id,
-      user_id: profile.id,
-      sender_name: profile.display_name,
-      sender_avatar: profile.avatar_emoji || '🌙',
-      msg_type: 'chat',
-      body
-    });
-    if (error) onToast(error.message);
-  }
-
-  if (activeRoom) {
-    const seatMap = Object.fromEntries(seats.map(s => [s.seat_index, s]));
-    const isMgr = activeRoom.host_id === profile.id || isStaffRole(profile.role);
-
-    return (
-      <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
-        <div className="between" style={{ padding: '12px 12px 8px', borderBottom: '1px solid var(--border)' }}>
-          <div style={{ minWidth: 0 }}>
-            <div style={{ fontWeight: 900, fontSize: 15, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{activeRoom.name}</div>
-            <div className="muted" style={{ fontSize: 11 }}>{activeRoom.category} • Host: {activeRoom.host_name}</div>
-          </div>
-          <button className="btn btn-danger btn-sm" onClick={leaveRoom}>Leave Room</button>
-        </div>
-
-        <div style={{ padding: '10px 12px', borderBottom: '1px solid var(--border)' }}>
-          <div className="seat-grid">
-            {[0, 1, 2, 3, 4, 5, 6, 7].map(idx => {
-              const s = seatMap[idx] || { seat_index: idx, user_id: null, is_locked: false, is_muted: false };
-              const mine = s.user_id === profile.id;
-              return (
-                <button
-                  key={idx}
-                  className={`seat-tile ${idx === 0 ? 'host' : ''}`}
-                  onClick={() => {
-                    if (mine) seatAction(idx, 'leave');
-                    else if (!s.user_id && !s.is_locked) seatAction(idx, 'take');
-                    else if (isMgr && s.user_id) seatAction(idx, 'leave');
-                    else if (isMgr) seatAction(idx, s.is_locked ? 'unlock' : 'lock');
-                  }}
-                >
-                  <div style={{ fontSize: 22 }}>
-                    {s.is_locked ? '🔒' : s.user_id ? (s.profiles?.avatar_emoji || '🌙') : (idx === 0 ? '👑' : '+')}
-                  </div>
-                  <div style={{ fontSize: 10, maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {s.user_id ? (s.profiles?.display_name || 'Seated') : idx === 0 ? 'Host' : `Seat ${idx}`}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-          <div className="muted" style={{ fontSize: 10.5, marginTop: 6 }}>
-            Seats & chat sync live via Supabase. Real microphone audio connects in Phase 2 (LiveKit).
-          </div>
-        </div>
-
-        <div className="chat-box">
-          {messages.map(m => (
-            <div key={m.id} className={`bubble ${m.user_id === profile.id ? 'mine' : ''}`}>
-              <div style={{ fontSize: 10.5, fontWeight: 800, opacity: 0.85 }}>{m.sender_avatar} {m.sender_name}</div>
-              <div>{m.body}</div>
-            </div>
+  return (
+    <div className="lobby-shell">
+      {/* Top Bar: Related | All | Popular + Search + Create (+) */}
+      <header className="lobby-header">
+        <div className="lobby-tabs">
+          {LOBBY_TABS.map((t) => (
+            <button
+              key={t}
+              className={`lobby-tab ${lobbyTab === t ? 'active' : ''}`}
+              onClick={() => setLobbyTab(t)}
+            >
+              {t}
+            </button>
           ))}
         </div>
 
-        <form className="toolbar" onSubmit={sendRoomMessage}>
-          <input className="field" value={chatText} onChange={e => setChatText(e.target.value)} placeholder="Type in room chat..." />
-          <button className="btn btn-gold" type="submit">Send</button>
-        </form>
-      </div>
-    );
-  }
+        <div className="lobby-actions">
+          <button
+            className="lobby-icon-btn"
+            onClick={() => setShowSearch((v) => !v)}
+            title="Search rooms"
+          >
+            <Search size={18} />
+          </button>
+          <button
+            className="lobby-create-fab"
+            onClick={() => setShowCreate(true)}
+            title="Create Voice Room"
+          >
+            <Plus size={18} />
+          </button>
+        </div>
+      </header>
 
-  return (
-    <div className="scroll-body">
-      <div className="between">
-        <h2 style={{ fontSize: 19, fontWeight: 900 }}>Rooms</h2>
-        <button className="btn btn-pink btn-sm" onClick={() => setCreating(v => !v)}>+ Create Room</button>
-      </div>
-
-      {creating && (
-        <form className="card" onSubmit={createRoom}>
-          <div>
-            <label className="label">Room Title</label>
-            <input className="field" required value={newName} onChange={e => setNewName(e.target.value)} placeholder="Midnight Hangout" />
-          </div>
-          <div>
-            <label className="label">Description</label>
-            <input className="field" value={newDesc} onChange={e => setNewDesc(e.target.value)} placeholder="Chill & games" />
-          </div>
-          <div>
-            <label className="label">Category</label>
-            <select className="field" value={newCat} onChange={e => setNewCat(e.target.value)}>
-              <option>Parties</option>
-              <option>Games</option>
-              <option>Music</option>
-              <option>Open Rooms</option>
-            </select>
-          </div>
-          <button className="btn btn-gold" type="submit">Create & Enter</button>
-        </form>
+      {showSearch && (
+        <div className="lobby-search-row">
+          <input
+            type="text"
+            placeholder="Search room name, tag, or mode..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            autoFocus
+          />
+        </div>
       )}
 
-      {rooms.map(r => (
-        <div key={r.id} className="card row" style={{ cursor: 'pointer' }} onClick={() => setActiveRoom(r)}>
-          <div className="avatar">🎙️</div>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ fontWeight: 800, fontSize: 14 }}>{r.name}</div>
-            <div className="muted">{r.category} • Host: {r.host_name}</div>
+      {/* Promo Banner */}
+      <div className="lobby-promo" onClick={() => setShowCreate(true)}>
+        <div>
+          <div className="lobby-promo-tag">
+            <Sparkles size={12} /> LUNA VOICE PARTY
           </div>
-          <span className="badge online">Join</span>
+          <h3>Host a 5-Mode Room & Earn Charm</h3>
+          <p>Normal • Acquaint • Auction • YouTube Watch Party • Games</p>
         </div>
-      ))}
+        <span className="lobby-promo-cta">Host +</span>
+      </div>
+
+      {/* Category Filter Chips */}
+      <div className="lobby-chips">
+        {CATEGORY_CHIPS.map((c) => (
+          <button
+            key={c}
+            className={`lobby-chip ${category === c ? 'active' : ''}`}
+            onClick={() => setCategory(c)}
+          >
+            {c}
+          </button>
+        ))}
+      </div>
+
+      {/* Room List Rows */}
+      <div className="lobby-list">
+        {loading ? (
+          <div className="lobby-empty">Loading voice rooms...</div>
+        ) : visibleRooms.length === 0 ? (
+          <div className="lobby-empty">
+            <p>No rooms found in this tab yet.</p>
+            <button className="lobby-confirm-btn" onClick={() => setShowCreate(true)}>
+              Create Voice Room
+            </button>
+          </div>
+        ) : (
+          visibleRooms.map((room) => {
+            const host = hostsMap[room.host_id || room.owner_id];
+            const count = seatCounts[room.id] || 0;
+            const modeLabel = (room.room_mode || 'normal').toUpperCase();
+            const tagLabel = room.room_tag || 'Friends';
+
+            return (
+              <button
+                key={room.id}
+                className="lobby-room-row"
+                onClick={() => onEnterRoom?.(room)}
+              >
+                <div className="lobby-room-thumb">
+                  {host?.avatar_url ? (
+                    <img src={host.avatar_url} alt={room.title} />
+                  ) : (
+                    <span>{(room.title || 'L').slice(0, 1).toUpperCase()}</span>
+                  )}
+                  <span className="lobby-mode-pill">{modeLabel}</span>
+                </div>
+
+                <div className="lobby-room-info">
+                  <div className="lobby-room-name">
+                    <span>{room.title || room.name || 'LUNA Room'}</span>
+                    {room.is_password_protected && <Lock size={13} />}
+                  </div>
+                  <div className="lobby-room-meta">
+                    <span className="lobby-tag-badge">{tagLabel}</span>
+                    <span className="lobby-live-count">
+                      <Users size={12} /> {Math.max(count, 1)}
+                    </span>
+                    <span className="lobby-host-by">
+                      {host?.display_name ? `by ${host.display_name}` : ''}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="lobby-medals">
+                  <span className="medal-dot m-gold">👑</span>
+                  <span className="medal-dot m-silver">✨</span>
+                </div>
+              </button>
+            );
+          })
+        )}
+      </div>
+
+      {/* Create Voice Room Modal (matches WePlay 00:12) */}
+      {showCreate && (
+        <div className="wp-backdrop" onClick={() => setShowCreate(false)}>
+          <form
+            className="wp-sheet create-room-sheet"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleCreateRoom}
+          >
+            <div className="wp-sheet-head">
+              <button
+                type="button"
+                className="wp-close-x"
+                onClick={() => setShowCreate(false)}
+              >
+                <X size={16} />
+              </button>
+              <div className="wp-sheet-title">Create Voice Room</div>
+              <div style={{ width: 30 }} />
+            </div>
+
+            <input
+              type="text"
+              className="create-title-input"
+              placeholder="Enter room title"
+              value={newTitle}
+              onChange={(e) => setNewTitle(e.target.value)}
+              maxLength={40}
+              required
+            />
+
+            <div className="create-toggle-row">
+              <span>Password Protected</span>
+              <button
+                type="button"
+                className={`create-switch ${newLocked ? 'on' : ''}`}
+                onClick={() => setNewLocked((v) => !v)}
+              >
+                <span />
+              </button>
+            </div>
+
+            <div className="create-label">Room mode</div>
+            <div className="create-mode-grid">
+              {CREATE_MODES.map((m) => {
+                const Icon = m.icon;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className={`create-mode-card ${newMode === m.id ? 'active' : ''}`}
+                    onClick={() => setNewMode(m.id)}
+                  >
+                    {m.isNew && <span className="create-new-pill">NEW</span>}
+                    <Icon size={22} color={m.color} />
+                    <span>{m.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="create-label">Select Room Tag</div>
+            <div className="create-tag-row">
+              {ROOM_TAGS.map((tag) => (
+                <button
+                  key={tag}
+                  type="button"
+                  className={`create-tag-pill ${newTag === tag ? 'active' : ''}`}
+                  onClick={() => setNewTag(tag)}
+                >
+                  {tag}
+                </button>
+              ))}
+            </div>
+
+            <button type="submit" className="lobby-confirm-btn" disabled={creating}>
+              {creating ? 'Creating...' : 'Confirm'}
+            </button>
+          </form>
+        </div>
+      )}
     </div>
   );
 }
