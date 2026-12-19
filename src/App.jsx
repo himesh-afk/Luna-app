@@ -13,7 +13,7 @@ export default function App() {
   const [session, setSession] = useState(null);
   const [profile, setProfile] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState('home');
+  const [tab, setTab] = useState('rooms');
   const [toastMsg, setToastMsg] = useState('');
   const [activeRoom, setActiveRoom] = useState(null);
   const [roomMinimized, setRoomMinimized] = useState(false);
@@ -27,9 +27,7 @@ export default function App() {
   async function fetchProfile(userId) {
     const { data } = await supabase.from('profiles').select('*').eq('id', userId).single();
     setProfile(data || null);
-    if (data?.theme_preference) {
-      setTheme(data.theme_preference);
-    }
+    if (data?.theme_preference) setTheme(data.theme_preference);
     setLoading(false);
   }
 
@@ -61,6 +59,11 @@ export default function App() {
     if (profile?.id) {
       await supabase.from('profiles').update({ theme_preference: next }).eq('id', profile.id);
     }
+  }
+
+  function handleEnterRoom(room) {
+    setActiveRoom(room);
+    setRoomMinimized(false);
   }
 
   function handleProfilePatch(patch) {
@@ -103,10 +106,7 @@ export default function App() {
           {tab === 'home' && (
             <HomePage
               profile={profile}
-              onEnterRoom={(room) => {
-                setActiveRoom(room);
-                setRoomMinimized(false);
-              }}
+              onEnterRoom={handleEnterRoom}
               onOpenRoomsTab={() => setTab('rooms')}
               onProfileUpdated={handleProfilePatch}
               onToast={onToast}
@@ -114,13 +114,18 @@ export default function App() {
               onToggleTheme={handleToggleTheme}
             />
           )}
-          {tab === 'rooms' && <RoomsPage profile={profile} onToast={onToast} />}
+          {tab === 'rooms' && (
+            <RoomsPage
+              profile={profile}
+              onEnterRoom={handleEnterRoom}
+              onToast={onToast}
+            />
+          )}
           {tab === 'chat' && <SocialChatPage profile={profile} onToast={onToast} />}
           {tab === 'profile' && (
             <ProfilePage profile={profile} onProfileUpdated={setProfile} onToast={onToast} />
           )}
 
-          {/* Minimized Floating Room Bar */}
           {activeRoom && roomMinimized && (
             <div className="mini-room-pill">
               <button className="mini-room-open" onClick={() => setRoomMinimized(false)}>
@@ -134,14 +139,12 @@ export default function App() {
                   setActiveRoom(null);
                   setRoomMinimized(false);
                 }}
-                aria-label="Leave room"
               >
                 <X size={14} />
               </button>
             </div>
           )}
 
-          {/* Upgraded Glass Bottom Navigation */}
           <nav className="luna-nav-bar">
             <button className={`luna-nav-item ${tab === 'home' ? 'active' : ''}`} onClick={() => setTab('home')}>
               <Home size={20} />
@@ -149,7 +152,7 @@ export default function App() {
             </button>
             <button className={`luna-nav-item ${tab === 'rooms' ? 'active' : ''}`} onClick={() => setTab('rooms')}>
               <Radio size={20} />
-              <span>Rooms</span>
+              <span>Voice Room</span>
             </button>
             <button className={`luna-nav-item ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
               <MessageCircle size={20} />
@@ -157,7 +160,7 @@ export default function App() {
             </button>
             <button className={`luna-nav-item ${tab === 'profile' ? 'active' : ''}`} onClick={() => setTab('profile')}>
               <User size={20} />
-              <span>Profile</span>
+              <span>Me</span>
             </button>
           </nav>
         </>
