@@ -508,7 +508,7 @@ button { cursor: pointer; border: none; background: none; }
   gap: 3px;
   font-size: 10px;
   font-weight: 700;
-  padding: 1px 7px;
+  padding: 1px 7px;  
   border-radius: 999px;
   background: rgba(236, 72, 153, 0.16);
   color: #f9a8d4;
@@ -2332,3 +2332,172 @@ button { cursor: pointer; border: none; background: none; }
 .wp-lb-rank.r-3 { color: #fb923c; }
 .wp-lb-name { flex: 1; font-weight: 700; font-size: 13.5px; }
 .wp-lb-coins { font-weight: 800; color: #fde047; font-size: 13px; }
+/* =====================================================================
+   LUNA TRANSFORMATION — UNIFIED DESIGN SYSTEM (PHASES 3–7)
+   ===================================================================== */
+:root {
+  --bg-void: #070514;
+  --bg-canvas: #0d0a21;
+  --bg-card: rgba(23, 19, 49, 0.84);
+  --bg-card-solid: #161233;
+  --bg-glass: rgba(255, 255, 255, 0.06);
+  --border-subtle: rgba(167, 139, 250, 0.18);
+  --border-active: rgba(167, 139, 250, 0.52);
+
+  --text-primary: #f8fafc;
+  --text-secondary: #a5a8ce;
+  --text-muted: #6f739e;
+
+  --accent-purple: #8b5cf6;
+  --accent-violet: #6d28d9;
+  --accent-blue: #3b82f6;
+  --accent-cyan: #38bdf8;
+  --accent-pink: #ec4899;
+  --accent-gold: #facc15;
+  --accent-green: #22c55e;
+  --accent-red: #ef4444;
+
+  --grad-brand: linear-gradient(135deg, #8b5cf6 0%, #3b82f6 50%, #ec4899 100%);
+  --grad-cta: linear-gradient(135deg, #7c3aed 0%, #ec4899 100%);
+  --grad-gold: linear-gradient(135deg, #fde047 0%, #f59e0b 100%);
+  --grad-cool: linear-gradient(135deg, #06b6d4 0%, #6366f1 100%);
+
+  --radius-sm: 10px;
+  --radius-md: 16px;
+  --radius-lg: 22px;
+  --radius-pill: 999px;
+  --shadow-card: 0 12px 32px rgba(4, 3, 15, 0.45);
+  --shadow-glow: 0 8px 26px rgba(139, 92, 246, 0.35);
+}
+
+.luna-page {
+  max-width: 540px;
+  margin: 0 auto;
+  min-height: 100dvh;
+  padding: 14px 14px 104px;
+  background: radial-gradient(circle at 18% 0%, rgba(109, 40, 217, 0.24), transparent 48%),
+    radial-gradient(circle at 90% 15%, rgba(236, 72, 153, 0.14), transparent 42%),
+    var(--bg-void);
+  color: var(--text-primary);
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+.luna-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  backdrop-filter: blur(14px);
+  box-shadow: var(--shadow-card);
+}
+
+.luna-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 11px 16px;
+  border-radius: var(--radius-pill);
+  border: none;
+  background: var(--grad-cta);
+  color: #fff;
+  font-size: 13.5px;
+  font-weight: 800;
+  cursor: pointer;
+  box-shadow: var(--shadow-glow);
+  transition: transform 0.14s ease, opacity 0.2s ease;
+}
+.luna-btn-primary:active { transform: scale(0.96); }
+.luna-btn-primary:disabled { opacity: 0.45; cursor: not-allowed; box-shadow: none; }
+
+.luna-btn-glass {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 9px 14px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-glass);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.luna-badge-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: var(--radius-pill);
+  background: rgba(34, 197, 94, 0.18);
+  border: 1px solid rgba(34, 197, 94, 0.4);
+  color: #86efac;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.4px;
+}
+
+.luna-nav-5 {
+  position: fixed;
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(95vw, 480px);
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  padding: 8px 6px calc(8px + env(safe-area-inset-bottom));
+  border-radius: 26px;
+  background: rgba(17, 13, 40, 0.92);
+  border: 1px solid var(--border-active);
+  backdrop-filter: blur(20px);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55);
+  z-index: 70;
+}
+
+.luna-nav-5 button {
+  position: relative;
+  background: none;
+  border: none;
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 4px 0;
+  cursor: pointer;
+  transition: color 0.18s ease, transform 0.16s ease;
+}
+
+.luna-nav-5 button.active {
+  color: #fff;
+  transform: translateY(-2px);
+}
+
+.luna-nav-5 button.active::after {
+  content: '';
+  position: absolute;
+  bottom: -4px;
+  width: 18px;
+  height: 3px;
+  border-radius: 99px;
+  background: var(--grad-brand);
+}
+
+.luna-unread-dot {
+  position: absolute;
+  top: 1px;
+  right: 18%;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent-pink);
+  color: #fff;
+  font-size: 9px;
+  font-weight: 900;
+  display: grid;
+  place-items: center;
+}
