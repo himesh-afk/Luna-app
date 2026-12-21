@@ -32,6 +32,8 @@ import {
   Star,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase.js';
+import RoomManagementHub from '../components/RoomManagementHub.jsx';
+import { awardRoomExp } from '../lib/roomEngine.js';
 
 const SCHEMA = {
   seatCol: 'seat_number',
@@ -147,6 +149,8 @@ export default function VoiceRoom({
   const [showGiftDrawer, setShowGiftDrawer] = useState(false);
   const [showLeaderboard, setShowLeaderboard] = useState(false);
   const [showTreasureModal, setShowTreasureModal] = useState(false);
+  const [showRoomHub, setShowRoomHub] = useState(false);
+  const [a11y, setA11y] = useState({ largeText: false, reducedMotion: false, highContrast: false });
   const [seatActionSheet, setSeatActionSheet] = useState(null);
   const [profilePopup, setProfilePopup] = useState(null);
   const [popupCharms, setPopupCharms] = useState([]);
@@ -651,6 +655,7 @@ export default function VoiceRoom({
       setChatInput(text);
     } else {
       setTaskDone((t) => ({ ...t, msg: true }));
+      awardRoomExp(roomId, 'message', 5, `msg_${myId}_${Math.floor(Date.now() / 60000)}`);
     }
   };
 
@@ -1295,6 +1300,13 @@ export default function VoiceRoom({
               <button
                 onClick={() => {
                   navigator.clipboard?.writeText(window.location.href).catch(() => {});
+              <button 
+                onClick={() => { 
+                  setShowGridMenu(false);
+                  setShowRoomHub(true); }}>
+  <Star size={19} />
+  <span>Room Hub</span>
+</button>    
                   showToast('Invite link copied!');
                   setShowGridMenu(false);
                 }}
@@ -1738,6 +1750,23 @@ export default function VoiceRoom({
           </div>
         </div>
       )}
+ )}
+
+      {showRoomHub && (
+        <RoomManagementHub
+          roomId={roomId}
+          myId={myId}
+          isOwner={isHost}
+          onClose={() => setShowRoomHub(false)}
+          onRoomUpdated={() => fetchSeats()}
+          onToast={showToast}
+          a11y={a11y}
+          onUpdateA11y={setA11y}
+        />
+      )}
     </div>
+  );
+} 
+</div>
   );
 }
