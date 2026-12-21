@@ -1767,6 +1767,3 @@ export default function VoiceRoom({
     </div>
   );
 } 
-</div>
-  );
-}
