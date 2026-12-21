@@ -1,7 +1,7 @@
 {
   "name": "luna-app",
-  "compatibility_date": "2026-12-21"
+  "compatibility_date": "2026-12-21",
   "assets": {
-    "directory": "./dist"
+    "directory": "./dist",
+    "not_found_handling": "single-page-application"
   }
-}
