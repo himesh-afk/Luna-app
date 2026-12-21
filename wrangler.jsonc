@@ -1,6 +1,6 @@
 {
   "name": "luna-app",
-  "compatibility_date": "2026-12-22" to "2026-12-21",
+  "compatibility_date": "2026-12-21"
   "assets": {
     "directory": "./dist"
   }
