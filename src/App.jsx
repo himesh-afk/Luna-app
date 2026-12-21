@@ -8,6 +8,7 @@ import RoomsPage from './pages/RoomsPage.jsx';
 import SocialChatPage from './pages/SocialChatPage.jsx';
 import ProfilePage from './pages/ProfilePage.jsx';
 import VoiceRoom from './pages/VoiceRoom.jsx';
+import { useLiveKitVoice } from './lib/useLiveKitVoice.js';
 
 export default function App() {
   const [session, setSession] = useState(null);
@@ -18,6 +19,7 @@ export default function App() {
   const [activeRoom, setActiveRoom] = useState(null);
   const [roomMinimized, setRoomMinimized] = useState(false);
   const [theme, setTheme] = useState('dark');
+  const voiceAdapter = useLiveKitVoice(activeRoom?.id, profile, onToast);
 
   function onToast(msg) {
     setToastMsg(msg);
@@ -90,17 +92,18 @@ export default function App() {
           onToast={onToast}
         />
       ) : activeRoom && !roomMinimized ? (
-        <VoiceRoom
-          room={activeRoom}
-          currentUser={session.user}
-          profile={profile}
-          onLeave={() => {
-            setActiveRoom(null);
-            setRoomMinimized(false);
-          }}
-          onMinimize={() => setRoomMinimized(true)}
-          onProfileUpdated={handleProfilePatch}
-        />
+       <VoiceRoom
+  room={activeRoom}
+  currentUser={session.user}
+  profile={profile}
+  voiceAdapter={voiceAdapter}
+  onLeave={() => {
+    setActiveRoom(null);
+    setRoomMinimized(false);
+  }}
+  onMinimize={() => setRoomMinimized(true)}
+  onProfileUpdated={handleProfilePatch}
+/>
       ) : (
         <>
           {tab === 'home' && (
