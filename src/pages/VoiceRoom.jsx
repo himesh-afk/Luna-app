@@ -1,1769 +1,800 @@
-import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { supabase } from '../lib/supabase';
 import {
-  Crown,
-  Mic,
-  MicOff,
-  Volume2,
-  VolumeX,
-  Gift,
-  Send,
-  Lock,
-  Plus,
-  Trophy,
-  Sparkles,
-  X,
-  ChevronDown,
-  UserPlus,
-  UserCheck,
-  Coins,
-  LogOut,
-  Radio,
-  LayoutGrid,
-  Youtube,
-  Gamepad2,
-  Heart,
-  Gavel,
-  Link2,
-  Check,
-  Copy,
-  Smile,
-  Share2,
-  Flag,
-  Star,
-} from 'lucide-react';
-import { supabase } from '../lib/supabase.js';
-import RoomManagementHub from '../components/RoomManagementHub.jsx';
-import { awardRoomExp } from '../lib/roomEngine.js';
+  ROLE_META,
+  ROOM_THEMES,
+  ROOM_TYPES,
+  awardRoomXp,
+  createVoiceRoom,
+  deleteRoomMessage,
+  fetchRoomBundle,
+  handleMicRequest,
+  hasClientPermission,
+  listActiveRooms,
+  requestMic,
+  resolveAvatar,
+  resolveProfileName,
+  seatAction,
+  sendRoomMessage,
+  subscribeToRoom,
+  toggleFavouriteRoom,
+  toggleFollowRoom,
+  togglePinMessage,
+} from '../lib/roomEngine';
+import RoomManagementHub from '../components/RoomManagementHub';
 
-const SCHEMA = {
-  seatCol: 'seat_number',
-  msgCol: 'content',
-  msgUserCol: 'user_id',
-};
+const QUICK_EMOJIS = ['🔥', '👏', '😂', '❤️', '👑', '🎤', '🎉', '💯'];
 
-const ROOM_MODES = [
-  { id: 'normal', label: 'Normal', icon: Radio, color: '#38BDF8' },
-  { id: 'acquaint', label: 'Acquaint', icon: Heart, color: '#F472B6' },
-  { id: 'auction', label: 'Auction', icon: Gavel, color: '#FACC15' },
-  { id: 'video', label: 'Video', icon: Youtube, color: '#EF4444' },
-  { id: 'games', label: 'Games', icon: Gamepad2, color: '#A78BFA' },
-];
+export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, onLeave }) {
+  const [user, setUser] = useState(null);
+  const [activeRoomId, setActiveRoomId] = useState(() => {
+    if (propRoomId) return propRoomId;
+    if (propRoom?.id) return propRoom.id;
+    const qp = new URLSearchParams(window.location.search).get('room');
+    if (qp) return qp;
+    const parts = window.location.pathname.split('/').filter(Boolean);
+    const maybeUuid = parts[parts.length - 1];
+    return maybeUuid && maybeUuid.length >= 32 ? maybeUuid : null;
+  });
 
-const ACQUAINT_STEPS = ['Interact', 'Select', 'Reveal', 'Confess'];
-const QUICK_EMOJIS = ['😂', '🔥', '❤️', '👏', '😍', '🎉', '👑', '🌹', '✨', '😎'];
-const GIFT_TABS = ['Gift', 'Special', 'Luxury', 'Lucky', 'Package'];
-const GIFT_QTYS = [1, 5, 10, 99];
+  // Lobby fallback if opened without a roomId
+  const [lobbyRooms, setLobbyRooms] = useState([]);
+  const [creatingRoom, setCreatingRoom] = useState(false);
+  const [newRoomForm, setNewRoomForm] = useState({
+    name: '',
+    room_type: 'public',
+    seat_count: 8,
+    background_theme: 'midnight',
+  });
 
-const TREASURE_BOXES = [
-  { idx: 1, minutes: 1, vip: false, reward: 85 },
-  { idx: 2, minutes: 3, vip: false, reward: 120 },
-  { idx: 3, minutes: 6, vip: false, reward: 155 },
-  { idx: 4, minutes: 10, vip: true, reward: 190 },
-  { idx: 5, minutes: 15, vip: false, reward: 225 },
-  { idx: 6, minutes: 20, vip: false, reward: 260 },
-  { idx: 7, minutes: 30, vip: false, reward: 295 },
-  { idx: 8, minutes: 45, vip: true, reward: 330 },
-];
-
-const MINI_GAMES = [
-  { id: 'card', name: 'Oh My Card', tag: 'Classic Free', emoji: '🃏' },
-  { id: 'spy', name: "Who's the Spy", tag: 'Party Free', emoji: '🕵️' },
-  { id: 'spin', name: 'Mic Truth/Dare', tag: 'Party', emoji: '🎯' },
-  { id: 'ludo', name: 'Ludo Royale', tag: 'Classic', emoji: '🎲' },
-];
-
-function extractYouTubeId(input = '') {
-  const raw = input.trim();
-  if (/^[a-zA-Z0-9_-]{11}$/.test(raw)) return raw;
-  const patterns = [
-    /(?:youtube\.com\/watch\?v=)([a-zA-Z0-9_-]{11})/,
-    /(?:youtu\.be\/)([a-zA-Z0-9_-]{11})/,
-    /(?:youtube\.com\/shorts\/)([a-zA-Z0-9_-]{11})/,
-    /(?:youtube\.com\/embed\/)([a-zA-Z0-9_-]{11})/,
-    /(?:youtube\.com\/live\/)([a-zA-Z0-9_-]{11})/,
-  ];
-  for (const re of patterns) {
-    const m = raw.match(re);
-    if (m?.[1]) return m[1];
-  }
-  return null;
-}
-
-const getFrameClass = (frameId) => {
-  if (frameId === 'frame_violet') return 'frame-violet';
-  if (frameId === 'frame_gold') return 'frame-gold';
-  if (frameId === 'frame_celestial') return 'frame-celestial';
-  return 'frame-none';
-};
-
-const formatCompact = (num = 0) => {
-  if (num >= 1000000) return `${(num / 1000000).toFixed(1)}M`;
-  if (num >= 1000) return `${(num / 1000).toFixed(1)}K`;
-  return String(num);
-};
-
-export default function VoiceRoom({
-  room,
-  currentUser,
-  profile,
-  onLeave,
-  onMinimize,
-  onProfileUpdated,
-  voiceAdapter = null,
-}) {
-  const myId = currentUser?.id || profile?.id;
-  const roomId = room?.id;
-  const roomTitle = room?.title || room?.name || 'LUNA Club';
-  const roomCode = room?.room_code || String(roomId || '').slice(0, 7).toUpperCase();
-  const hostId = room?.host_id || room?.owner_id || room?.created_by;
-  const isHost = Boolean(myId && hostId && myId === hostId);
-
-  // Room Mode & Activity state
-  const [roomMode, setRoomMode] = useState(room?.room_mode || 'normal');
-  const [pendingModeSwitch, setPendingModeSwitch] = useState(null);
-  const [acquaintStep, setAcquaintStep] = useState(0);
-  const [auctionTab, setAuctionTab] = useState('bidding');
-  const [activeGame, setActiveGame] = useState(MINI_GAMES[0]);
-  const [gameReady, setGameReady] = useState(false);
-
-  // Watch-together YouTube state
-  const [videoId, setVideoId] = useState(room?.active_video_id || '');
-  const [videoTitle, setVideoTitle] = useState(room?.active_video_title || '');
-  const [showVideoPicker, setShowVideoPicker] = useState(false);
-  const [videoUrlInput, setVideoUrlInput] = useState('');
-
-  // Seats, chat, profiles & presence
-  const [seats, setSeats] = useState([]);
-  const [profilesMap, setProfilesMap] = useState({});
-  const [messages, setMessages] = useState([]);
-  const [onlineUsers, setOnlineUsers] = useState([]);
+  // Live room state
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [bundle, setBundle] = useState(null);
+  const [selectedSeat, setSelectedSeat] = useState(null);
+  const [showHub, setShowHub] = useState(false);
+  const [showRequests, setShowRequests] = useState(false);
+  const [showMembers, setShowMembers] = useState(false);
   const [chatInput, setChatInput] = useState('');
-  const [showEmojiBar, setShowEmojiBar] = useState(false);
-  const [speakerMuted, setSpeakerMuted] = useState(false);
-  const [giftSoundsOn, setGiftSoundsOn] = useState(true);
+  const [replyTarget, setReplyTarget] = useState(null);
+  const [lastSentAt, setLastSentAt] = useState(0);
   const [toast, setToast] = useState(null);
-  const [copiedId, setCopiedId] = useState(false);
+  const [levelUpBanner, setLevelUpBanner] = useState(null);
 
-  // Drawers & Modals
-  const [showGridMenu, setShowGridMenu] = useState(false);
-  const [showGiftDrawer, setShowGiftDrawer] = useState(false);
-  const [showLeaderboard, setShowLeaderboard] = useState(false);
-  const [showTreasureModal, setShowTreasureModal] = useState(false);
-  const [showRoomHub, setShowRoomHub] = useState(false);
-  const [a11y, setA11y] = useState({ largeText: false, reducedMotion: false, highContrast: false });
-  const [seatActionSheet, setSeatActionSheet] = useState(null);
-  const [profilePopup, setProfilePopup] = useState(null);
-  const [popupCharms, setPopupCharms] = useState([]);
-  const [followingMap, setFollowingMap] = useState({});
-
-  // Gifting & Leaderboard
-  const [gifts, setGifts] = useState([]);
-  const [giftTab, setGiftTab] = useState('Gift');
-  const [selectedGift, setSelectedGift] = useState(null);
-  const [giftRecipientId, setGiftRecipientId] = useState(null);
-  const [giftQty, setGiftQty] = useState(1);
-  const [sendingGift, setSendingGift] = useState(false);
-  const [leaderboardRows, setLeaderboardRows] = useState([]);
-  const [topTicker, setTopTicker] = useState(null);
-  const [fullscreenQueue, setFullscreenQueue] = useState([]);
-  const [activeFullscreenGift, setActiveFullscreenGift] = useState(null);
-
-  // Watch-Time Treasure Box timer + Daily Tasks
-  const [secondsInRoom, setSecondsInRoom] = useState(0);
-  const [claimedBoxes, setClaimedBoxes] = useState({});
-  const [claimingBox, setClaimingBox] = useState(null);
-  const [taskDone, setTaskDone] = useState({ follow: false, gift: false, msg: false });
-
+  const prevLevelRef = useRef(null);
   const chatEndRef = useRef(null);
-  const channelRef = useRef(null);
 
-  const showToast = useCallback((text, type = 'info') => {
-    setToast({ text, type, id: Date.now() });
+  const showToast = useCallback((text, isError = false) => {
+    setToast({ text, isError });
+    setTimeout(() => setToast(null), 3200);
   }, []);
 
+  // Load signed-in user
   useEffect(() => {
-    if (!toast) return;
-    const t = setTimeout(() => setToast(null), 2800);
-    return () => clearTimeout(t);
-  }, [toast]);
-
-  useEffect(() => {
-    const iv = setInterval(() => setSecondsInRoom((s) => s + 1), 1000);
-    return () => clearInterval(iv);
-  }, []);
-
-  const hydrateProfiles = useCallback(async (userIds) => {
-    const clean = [...new Set(userIds.filter(Boolean))];
-    if (!clean.length) return;
-    const { data, error } = await supabase
-      .from('profiles')
-      .select('id, username, display_name, user_code, avatar_url, bio, level, charm, coins, gender, active_frame_id')
-      .in('id', clean);
-    if (!error && data) {
-      setProfilesMap((prev) => {
-        const next = { ...prev };
-        data.forEach((p) => {
-          next[p.id] = p;
-        });
-        return next;
-      });
-    }
-  }, []);
-
-  const fetchSeats = useCallback(async () => {
-    if (!roomId) return;
-    const { data, error } = await supabase
-      .from('room_seats')
-      .select('*')
-      .eq('room_id', roomId)
-      .order(SCHEMA.seatCol, { ascending: true });
-    if (!error && data) {
-      setSeats(data);
-      const ids = data.map((s) => s.user_id).filter(Boolean);
-      if (hostId) ids.push(hostId);
-      hydrateProfiles(ids);
-    }
-  }, [roomId, hostId, hydrateProfiles]);
-
-  const fetchMessages = useCallback(async () => {
-    if (!roomId) return;
-    const { data, error } = await supabase
-      .from('room_messages')
-      .select('*')
-      .eq('room_id', roomId)
-      .order('created_at', { ascending: false })
-      .limit(45);
-    if (!error && data) {
-      const list = [...data].reverse();
-      setMessages(list);
-      hydrateProfiles(list.map((m) => m[SCHEMA.msgUserCol]));
-    }
-  }, [roomId, hydrateProfiles]);
-
-  const fetchGifts = useCallback(async () => {
-    const { data, error } = await supabase
-      .from('gifts')
-      .select('*')
-      .order('sort_order', { ascending: true });
-    if (!error && data?.length) {
-      setGifts(data);
-      setSelectedGift((prev) => prev || data[0]);
-    }
-  }, []);
-
-  const fetchLeaderboard = useCallback(async () => {
-    if (!roomId) return;
-    const { data, error } = await supabase
-      .from('gift_transactions')
-      .select('sender_id, total_cost')
-      .eq('room_id', roomId);
-    if (!error && data) {
-      const totals = {};
-      data.forEach((tx) => {
-        totals[tx.sender_id] = (totals[tx.sender_id] || 0) + (tx.total_cost || 0);
-      });
-      const ranked = Object.entries(totals)
-        .map(([userId, totalCoins]) => ({ userId, totalCoins }))
-        .sort((a, b) => b.totalCoins - a.totalCoins)
-        .slice(0, 10);
-      setLeaderboardRows(ranked);
-      hydrateProfiles(ranked.map((r) => r.userId));
-    }
-  }, [roomId, hydrateProfiles]);
-
-  const fetchTreasureClaims = useCallback(async () => {
-    if (!myId) return;
-    const today = new Date().toISOString().slice(0, 10);
-    const { data } = await supabase
-      .from('user_treasure_claims')
-      .select('box_index')
-      .eq('user_id', myId)
-      .eq('claim_date', today);
-    if (data) {
-      const map = {};
-      data.forEach((c) => {
-        map[c.box_index] = true;
-      });
-      setClaimedBoxes(map);
-    }
-  }, [myId]);
-
-  const triggerGiftFx = useCallback((payload) => {
-    setTopTicker({ ...payload, key: Date.now() });
-    if (payload.effectType === 'fullscreen' || payload.animationUrl) {
-      setFullscreenQueue((prev) => [...prev, { ...payload, key: `${Date.now()}-${Math.random()}` }]);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!topTicker) return;
-    const t = setTimeout(() => setTopTicker(null), 4500);
-    return () => clearTimeout(t);
-  }, [topTicker]);
-
-  useEffect(() => {
-    if (activeFullscreenGift || fullscreenQueue.length === 0) return;
-    const [nextGift, ...rest] = fullscreenQueue;
-    setActiveFullscreenGift(nextGift);
-    setFullscreenQueue(rest);
-    const t = setTimeout(() => setActiveFullscreenGift(null), nextGift.durationMs || 5000);
-    return () => clearTimeout(t);
-  }, [activeFullscreenGift, fullscreenQueue]);
-
-  useEffect(() => {
-    if (!roomId || !myId) return;
-    fetchSeats();
-    fetchMessages();
-    fetchGifts();
-    fetchLeaderboard();
-    fetchTreasureClaims();
-
-    supabase
-      .from('follows')
-      .select('following_id')
-      .eq('follower_id', myId)
-      .then(({ data }) => {
-        if (data) {
-          const map = {};
-          data.forEach((f) => {
-            map[f.following_id] = true;
-          });
-          setFollowingMap(map);
-        }
-      });
-
-    const channel = supabase.channel(`luna-room:${roomId}`, {
-      config: { presence: { key: myId } },
+    supabase.auth.getUser().then(({ data }) => {
+      setUser(data?.user || null);
     });
+  }, []);
 
-    channel
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'room_seats', filter: `room_id=eq.${roomId}` },
-        () => fetchSeats()
-      )
-      .on(
-        'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'room_messages', filter: `room_id=eq.${roomId}` },
-        (payload) => {
-          const msg = payload.new;
-          setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev.slice(-49), msg]));
-          hydrateProfiles([msg[SCHEMA.msgUserCol]]);
-        }
-      )
-      .on('broadcast', { event: 'gift_effect' }, ({ payload }) => {
-        triggerGiftFx(payload);
-        fetchLeaderboard();
-      })
-      .on('broadcast', { event: 'mode_change' }, ({ payload }) => {
-        if (payload?.mode) {
-          setRoomMode(payload.mode);
-          showToast(`Owner changed the mode to ${payload.mode.toUpperCase()}`);
-        }
-      })
-      .on('broadcast', { event: 'video_sync' }, ({ payload }) => {
-        setVideoId(payload?.videoId || '');
-        setVideoTitle(payload?.title || '');
-        if (payload?.videoId) showToast('Synced YouTube video started!');
-      })
-      .on('presence', { event: 'sync' }, () => {
-        const list = Object.values(channel.presenceState()).flat().filter(Boolean);
-        setOnlineUsers(list);
-      })
-      .subscribe(async (status) => {
-        if (status === 'SUBSCRIBED') {
-          await channel.track({
-            user_id: myId,
-            display_name: profile?.display_name || 'Guest',
-            avatar_url: profile?.avatar_url || null,
-          });
-        }
-      });
+  const loadRoom = useCallback(async () => {
+    if (!activeRoomId) {
+      setLoading(true);
+      try {
+        const list = await listActiveRooms();
+        setLobbyRooms(list);
+      } catch (err) {
+        setError(err.message);
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
 
-    channelRef.current = channel;
-    return () => {
-      supabase.removeChannel(channel);
-      channelRef.current = null;
-    };
-  }, [
-    roomId,
-    myId,
-    profile?.display_name,
-    profile?.avatar_url,
-    fetchSeats,
-    fetchMessages,
-    fetchGifts,
-    fetchLeaderboard,
-    fetchTreasureClaims,
-    hydrateProfiles,
-    triggerGiftFx,
-    showToast,
-  ]);
+    try {
+      const data = await fetchRoomBundle(activeRoomId, user?.id);
+      if (prevLevelRef.current && data.room.room_level > prevLevelRef.current) {
+        setLevelUpBanner({
+          prev: prevLevelRef.current,
+          next: data.room.room_level,
+        });
+        setTimeout(() => setLevelUpBanner(null), 5000);
+      }
+      prevLevelRef.current = data.room.room_level;
+      setBundle(data);
+      setError('');
+    } catch (err) {
+      setError(err.message || 'Could not load room');
+    } finally {
+      setLoading(false);
+    }
+  }, [activeRoomId, user?.id]);
 
+  useEffect(() => {
+    loadRoom();
+  }, [loadRoom]);
+
+  // Realtime sync
+  useEffect(() => {
+    if (!activeRoomId) return undefined;
+    const unsub = subscribeToRoom(activeRoomId, () => {
+      loadRoom();
+    });
+    return unsub;
+  }, [activeRoomId, loadRoom]);
+
+  // Award daily visit XP once per day per user
+  useEffect(() => {
+    if (!activeRoomId || !user?.id) return;
+    const today = new Date().toISOString().slice(0, 10);
+    awardRoomXp(activeRoomId, 'daily_visit', 25, `visit_${user.id}_${today}`);
+  }, [activeRoomId, user?.id]);
+
+  // Auto-scroll chat
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length]);
+  }, [bundle?.messages?.length]);
 
-  const seatsByNumber = useMemo(() => {
-    const map = {};
-    seats.forEach((s) => {
-      map[Number(s[SCHEMA.seatCol])] = s;
-    });
-    return map;
-  }, [seats]);
+  const myMember = useMemo(() => {
+    if (!bundle || !user) return null;
+    return bundle.members.find((m) => m.user_id === user.id) || null;
+  }, [bundle, user]);
 
-  const mySeat = useMemo(() => seats.find((s) => s.user_id === myId) || null, [seats, myId]);
+  const mySeat = useMemo(() => {
+    if (!bundle || !user) return null;
+    return bundle.seats.find((s) => s.user_id === user.id) || null;
+  }, [bundle, user]);
 
-  const activeSpeakers = useMemo(() => {
-    if (voiceAdapter?.activeSpeakerIds) return new Set(voiceAdapter.activeSpeakerIds);
-    return new Set();
-  }, [voiceAdapter]);
+  const handleCreateRoom = async (e) => {
+    e.preventDefault();
+    if (!user) return showToast('Please sign in first', true);
+    setCreatingRoom(true);
+    try {
+      const created = await createVoiceRoom(user.id, newRoomForm);
+      setActiveRoomId(created.id);
+      showToast('Room created!');
+    } catch (err) {
+      showToast(err.message || 'Failed to create room', true);
+    } finally {
+      setCreatingRoom(false);
+    }
+  };
 
-  const giftRecipients = useMemo(() => {
-    const list = [];
-    const seen = new Set();
-    seats.forEach((s) => {
-      if (s.user_id && s.user_id !== myId && !seen.has(s.user_id)) {
-        seen.add(s.user_id);
-        list.push({
-          seatNum: Number(s[SCHEMA.seatCol]),
-          userId: s.user_id,
-          profile: profilesMap[s.user_id],
-        });
+  const runSeatAction = async (seatNumber, action, targetUserId = null) => {
+    try {
+      await seatAction(activeRoomId, seatNumber, action, targetUserId);
+      if (action === 'take') {
+        awardRoomXp(activeRoomId, 'voice_seat', 15, `seat_${user?.id}_${Date.now().toString().slice(0, 8)}`);
       }
-    });
-    if (hostId && hostId !== myId && !seen.has(hostId)) {
-      list.unshift({ seatNum: 0, userId: hostId, profile: profilesMap[hostId] });
-    }
-    return list;
-  }, [seats, myId, hostId, profilesMap]);
-
-  useEffect(() => {
-    if (showGiftDrawer && !giftRecipientId && giftRecipients.length > 0) {
-      setGiftRecipientId(giftRecipients[0].userId);
-    }
-  }, [showGiftDrawer, giftRecipientId, giftRecipients]);
-
-  const postSystemNote = async (text) => {
-    if (!roomId || !myId) return;
-    await supabase.from('room_messages').insert({
-      room_id: roomId,
-      [SCHEMA.msgUserCol]: myId,
-      [SCHEMA.msgCol]: `🔔 system: ${text}`,
-    });
-  };
-
-  const openProfileCard = async (targetProfile, seatObj = null, seatNum = null) => {
-    if (!targetProfile) return;
-    setProfilePopup({ profile: targetProfile, seat: seatObj, seatNum });
-    const { data: uc } = await supabase
-      .from('user_charms')
-      .select('charm_id')
-      .eq('user_id', targetProfile.id);
-    if (uc?.length) {
-      const { data: defs } = await supabase
-        .from('charms')
-        .select('*')
-        .in('id', uc.map((c) => c.charm_id));
-      setPopupCharms(defs || []);
-    } else {
-      setPopupCharms([]);
+      setSelectedSeat(null);
+      await loadRoom();
+    } catch (err) {
+      showToast(err.message || 'Seat action failed', true);
     }
   };
 
-  const handleSeatTap = async (seatNum) => {
-    const existing = seatsByNumber[seatNum];
-
-    if (existing?.user_id) {
-      const occupant = profilesMap[existing.user_id] || { id: existing.user_id, display_name: 'Member' };
-      openProfileCard(occupant, existing, seatNum);
-      return;
+  const handleRequestMic = async (preferredSeat = null) => {
+    if (!user) return showToast('Sign in to request mic', true);
+    try {
+      await requestMic(activeRoomId, user.id, preferredSeat, Boolean(myMember?.is_vip));
+      showToast('Mic request sent to room staff');
+      setSelectedSeat(null);
+    } catch (err) {
+      showToast(err.message || 'Could not send mic request', true);
     }
-
-    if (isHost && seatNum !== 0) {
-      setSeatActionSheet({ seatNum, seat: existing || null });
-      return;
-    }
-
-    if (seatNum === 0 && !isHost) {
-      showToast('Only the Room Host can take the Host seat', 'warn');
-      return;
-    }
-
-    if (existing?.is_locked) {
-      showToast('This seat is closed by the Host', 'warn');
-      return;
-    }
-
-    await claimSeat(seatNum);
   };
 
-  const claimSeat = async (seatNum) => {
-    const existing = seatsByNumber[seatNum];
+  const handleSendChat = async (e, overrideText = null) => {
+    if (e) e.preventDefault();
+    const text = (overrideText ?? chatInput).trim();
+    if (!text || !user || !bundle) return;
+
+    const room = bundle.room;
+    if (myMember?.is_banned) return showToast('You are banned from this room', true);
+    if (myMember?.is_muted_chat) return showToast('You are muted in chat', true);
+    if (room.chat_lockdown && !hasClientPermission(myMember, room, 'manage_chat')) {
+      return showToast('Chat lockdown is active', true);
+    }
+
+    const slowSec = Number(room.slow_mode_seconds || 0);
+    if (slowSec > 0 && !hasClientPermission(myMember, room, 'manage_chat')) {
+      const elapsed = (Date.now() - lastSentAt) / 1000;
+      if (elapsed < slowSec) {
+        return showToast(`Slow mode: wait ${Math.ceil(slowSec - elapsed)}s`, true);
+      }
+    }
+
+    try {
+      await sendRoomMessage(activeRoomId, user.id, text, {
+        replyTo: replyTarget?.id || null,
+        metadata: replyTarget ? { replyPreview: replyTarget.content.slice(0, 50) } : {},
+      });
+      setChatInput('');
+      setReplyTarget(null);
+      setLastSentAt(Date.now());
+      // Server-validated chat XP (deduped per minute window)
+      const minuteBucket = Math.floor(Date.now() / 60000);
+      awardRoomXp(activeRoomId, 'valid_chat', 5, `chat_${user.id}_${minuteBucket}`);
+    } catch (err) {
+      showToast(err.message || 'Could not send message', true);
+    }
+  };
+
+  const handleShare = () => {
+    const shareUrl = `${window.location.origin}/?room=${activeRoomId}`;
+    navigator.clipboard?.writeText(shareUrl);
+    showToast(`Room link copied! ID: ${bundle?.room?.room_code}`);
+  };
+
+  const handleLeaveRoom = async () => {
     if (mySeat) {
-      await supabase.from('room_seats').update({ user_id: null, is_muted: true }).eq('id', mySeat.id);
-    }
-
-    if (existing) {
-      const { error } = await supabase
-        .from('room_seats')
-        .update({ user_id: myId, is_muted: false, is_locked: false })
-        .eq('id', existing.id);
-      if (error) showToast(error.message, 'error');
-    } else {
-      const { error } = await supabase.from('room_seats').insert({
-        room_id: roomId,
-        [SCHEMA.seatCol]: seatNum,
-        user_id: myId,
-        is_muted: false,
-        is_locked: false,
-      });
-      if (error) showToast(error.message, 'error');
-    }
-
-    if (voiceAdapter?.setMicEnabled) await voiceAdapter.setMicEnabled(true);
-    setSeatActionSheet(null);
-    fetchSeats();
-  };
-
-  const handleLeaveSeat = async () => {
-    if (!mySeat) return;
-    await supabase.from('room_seats').update({ user_id: null, is_muted: true }).eq('id', mySeat.id);
-    if (voiceAdapter?.setMicEnabled) await voiceAdapter.setMicEnabled(false);
-    fetchSeats();
-  };
-
-  const handleToggleMic = async () => {
-    if (!mySeat) {
-      const candidateSeats = isHost ? [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] : [1, 2, 3, 4, 5, 6, 7, 8, 9];
-      const firstOpen = candidateSeats.find(
-        (n) => !seatsByNumber[n]?.user_id && !seatsByNumber[n]?.is_locked
-      );
-      if (firstOpen !== undefined) await claimSeat(firstOpen);
-      else showToast('All mics are currently occupied', 'warn');
-      return;
-    }
-
-    const nextMuted = !mySeat.is_muted;
-    const { error } = await supabase.from('room_seats').update({ is_muted: nextMuted }).eq('id', mySeat.id);
-    if (error) {
-      showToast(error.message, 'error');
-      return;
-    }
-    if (voiceAdapter?.setMicEnabled) await voiceAdapter.setMicEnabled(!nextMuted);
-    fetchSeats();
-  };
-
-  const handleHostSeatOp = async (op, seatObj, seatNum) => {
-    if (!isHost) return;
-    if (op === 'take') {
-      await claimSeat(seatNum);
-      return;
-    }
-    if (op === 'toggle_lock') {
-      if (seatObj) {
-        await supabase
-          .from('room_seats')
-          .update({ user_id: null, is_muted: true, is_locked: !seatObj.is_locked })
-          .eq('id', seatObj.id);
-      } else {
-        await supabase.from('room_seats').insert({
-          room_id: roomId,
-          [SCHEMA.seatCol]: seatNum,
-          user_id: null,
-          is_muted: true,
-          is_locked: true,
-        });
-      }
-      showToast('Operation successful', 'success');
-    } else if (op === 'mute' && seatObj) {
-      await supabase.from('room_seats').update({ is_muted: !seatObj.is_muted }).eq('id', seatObj.id);
-      showToast('Operation successful', 'success');
-    } else if (op === 'kick' && seatObj) {
-      await supabase.from('room_seats').update({ user_id: null, is_muted: true }).eq('id', seatObj.id);
-      showToast('Moved user off mic');
-    } else if (op === 'invite') {
-      navigator.clipboard?.writeText(window.location.href).catch(() => {});
-      showToast('Room invite link copied!');
-    }
-    setSeatActionSheet(null);
-    setProfilePopup(null);
-    fetchSeats();
-  };
-
-  const confirmModeSwitch = async (nextMode) => {
-    setPendingModeSwitch(null);
-    setShowGridMenu(false);
-
-    await supabase.from('room_seats').update({ user_id: null, is_muted: true }).eq('room_id', roomId);
-    await supabase.from('rooms').update({ room_mode: nextMode }).eq('id', roomId);
-
-    setRoomMode(nextMode);
-    if (channelRef.current) {
-      await channelRef.current.send({
-        type: 'broadcast',
-        event: 'mode_change',
-        payload: { mode: nextMode },
-      });
-    }
-    await postSystemNote(`Owner changed the mode to ${nextMode.toUpperCase()}`);
-    if (nextMode === 'video' && !videoId) setShowVideoPicker(true);
-    fetchSeats();
-  };
-
-  const handleAddYouTubeVideo = async (e) => {
-    e.preventDefault();
-    const parsedId = extractYouTubeId(videoUrlInput);
-    if (!parsedId) {
-      showToast('Paste a valid YouTube link (youtube.com or youtu.be)', 'error');
-      return;
-    }
-
-    setVideoId(parsedId);
-    setVideoTitle('YouTube Watch Party');
-    setShowVideoPicker(false);
-    setVideoUrlInput('');
-
-    await supabase
-      .from('rooms')
-      .update({ active_video_id: parsedId, active_video_title: 'YouTube Watch Party' })
-      .eq('id', roomId);
-
-    if (channelRef.current) {
-      await channelRef.current.send({
-        type: 'broadcast',
-        event: 'video_sync',
-        payload: { videoId: parsedId, title: 'YouTube Watch Party' },
-      });
-    }
-    showToast('Added Successfully!', 'success');
-  };
-
-  const handleSendChat = async (e) => {
-    e.preventDefault();
-    const text = chatInput.trim();
-    if (!text || !roomId || !myId) return;
-    setChatInput('');
-    setShowEmojiBar(false);
-    const { error } = await supabase.from('room_messages').insert({
-      room_id: roomId,
-      [SCHEMA.msgUserCol]: myId,
-      [SCHEMA.msgCol]: text,
-    });
-    if (error) {
-      showToast(error.message, 'error');
-      setChatInput(text);
-    } else {
-      setTaskDone((t) => ({ ...t, msg: true }));
-      awardRoomExp(roomId, 'message', 5, `msg_${myId}_${Math.floor(Date.now() / 60000)}`);
-    }
-  };
-
-  const handleSendGift = async () => {
-    if (!selectedGift || !giftRecipientId || sendingGift) return;
-    setSendingGift(true);
-    try {
-      const { data, error } = await supabase.rpc('send_gift', {
-        p_room_id: roomId,
-        p_receiver_id: giftRecipientId,
-        p_gift_id: selectedGift.id,
-        p_quantity: giftQty,
-      });
-      if (error) {
-        showToast(error.message, 'error');
-        return;
-      }
-
-      const receiver = profilesMap[giftRecipientId];
-      const receiverName = receiver?.display_name || 'Member';
-      const payload = {
-        senderName: profile?.display_name || 'Member',
-        receiverName,
-        giftName: selectedGift.name,
-        giftEmoji: selectedGift.icon_emoji,
-        badgeColor: selectedGift.badge_color,
-        quantity: giftQty,
-        charmAdded: data?.charm_added || selectedGift.charm_value * giftQty,
-        effectType: selectedGift.effect_type,
-        animationUrl: selectedGift.animation_url,
-        durationMs: selectedGift.duration_ms,
-      };
-
-      if (channelRef.current) {
-        await channelRef.current.send({ type: 'broadcast', event: 'gift_effect', payload });
-      }
-      triggerGiftFx(payload);
-
-      await supabase.from('room_messages').insert({
-        room_id: roomId,
-        [SCHEMA.msgUserCol]: myId,
-        [SCHEMA.msgCol]: `🎁 ${selectedGift.name} ×${giftQty} ${selectedGift.icon_emoji} to ${receiverName} • Receiver's Charm +${payload.charmAdded}`,
-      });
-
-      if (onProfileUpdated && data) {
-        onProfileUpdated({ coins: data.sender_coins, level: data.sender_level });
-      }
-      setTaskDone((t) => ({ ...t, gift: true }));
-      fetchLeaderboard();
-      hydrateProfiles([giftRecipientId, myId]);
-      setShowGiftDrawer(false);
-    } finally {
-      setSendingGift(false);
-    }
-  };
-
-  const handleClaimTreasure = async (box) => {
-    if (claimingBox || claimedBoxes[box.idx]) return;
-    setClaimingBox(box.idx);
-    try {
-      const { data, error } = await supabase.rpc('claim_treasure_box', { p_box_index: box.idx });
-      if (error) {
-        showToast(error.message, 'error');
-        return;
-      }
-      setClaimedBoxes((prev) => ({ ...prev, [box.idx]: true }));
-      if (onProfileUpdated && data?.new_balance !== undefined) {
-        onProfileUpdated({ coins: data.new_balance, level: data.new_level || profile?.level });
-      }
-      showToast(`Claimed Treasure Box #${box.idx}: +${data.coins_awarded} Coins!`, 'success');
-    } finally {
-      setClaimingBox(null);
-    }
-  };
-
-  const handleToggleFollow = async (targetId) => {
-    if (!targetId || targetId === myId) return;
-    if (followingMap[targetId]) {
-      await supabase.from('follows').delete().eq('follower_id', myId).eq('following_id', targetId);
-      setFollowingMap((p) => ({ ...p, [targetId]: false }));
-      showToast('Unfollowed');
-    } else {
-      const { error } = await supabase.from('follows').insert({ follower_id: myId, following_id: targetId });
-      if (!error) {
-        setFollowingMap((p) => ({ ...p, [targetId]: true }));
-        setTaskDone((t) => ({ ...t, follow: true }));
-        showToast('Following!', 'success');
+      try {
+        await seatAction(activeRoomId, mySeat.seat_number, 'leave');
+      } catch {
+        // ignore on exit
       }
     }
+    if (onLeave) return onLeave();
+    if (onBack) return onBack();
+    setActiveRoomId(null);
+    setBundle(null);
   };
 
-  const filteredGifts = useMemo(() => {
-    if (giftTab === 'Gift') return gifts;
-    if (giftTab === 'Luxury') return gifts.filter((g) => g.category === 'luxury' || g.category === 'limited');
-    if (giftTab === 'Lucky') return gifts.filter((g) => g.category === 'lucky');
-    if (giftTab === 'Special') return gifts.filter((g) => g.effect_type === 'fullscreen' || g.effect_type === 'burst');
-    return gifts;
-  }, [gifts, giftTab]);
-
-  const renderMicPod = (seatNum, opts = {}) => {
-    const { large = false, compact = false, labelOverride = null } = opts;
-    const seat = seatsByNumber[seatNum];
-    const occupant = seat?.user_id ? profilesMap[seat.user_id] : null;
-    const isOccupied = Boolean(seat?.user_id);
-    const isLocked = Boolean(seat?.is_locked);
-    const isMuted = Boolean(seat?.is_muted);
-    const isSpeaking =
-      isOccupied && !isMuted && (voiceAdapter ? activeSpeakers.has(seat.user_id) : seat.user_id === myId);
-
+  // LOBBY VIEW (if no roomId passed)
+  if (!activeRoomId) {
     return (
-      <button
-        key={seatNum}
-        className={`wp-pod ${large ? 'is-large' : ''} ${compact ? 'is-compact' : ''} ${
-          isOccupied ? 'is-occupied' : isLocked ? 'is-locked' : ''
-        }`}
-        onClick={() => handleSeatTap(seatNum)}
-      >
-        <div className="wp-pod-ring-wrap">
-          <div
-            className={`wp-pod-circle ${getFrameClass(occupant?.active_frame_id)} ${
-              isSpeaking ? 'is-speaking' : ''
-            }`}
-          >
-            {seatNum === 0 && (
-              <span className="wp-crown-pin">
-                <Crown size={11} />
-              </span>
-            )}
-            {isOccupied ? (
-              occupant?.avatar_url ? (
-                <img src={occupant.avatar_url} alt={occupant.display_name} className="wp-pod-img" />
-              ) : (
-                <div className="wp-pod-fallback">
-                  {(occupant?.display_name || 'U').slice(0, 1).toUpperCase()}
-                </div>
-              )
-            ) : (
-              <div className="wp-pod-empty">
-                {isLocked ? <Lock size={compact ? 12 : 16} /> : <Plus size={compact ? 14 : 18} />}
-              </div>
-            )}
-
-            {isOccupied && (
-              <span className={`wp-mic-badge ${isMuted ? 'muted' : 'live'}`}>
-                {isMuted ? <MicOff size={9} /> : <Mic size={9} />}
-              </span>
-            )}
-          </div>
-
-          {isSpeaking && !compact && (
-            <div className="wp-wave" aria-hidden="true">
-              <span />
-              <span />
-              <span />
+      <div className="lvr-shell" style={{ background: ROOM_THEMES.midnight.bg, padding: 16 }}>
+        <style>{SCOPED_CSS}</style>
+        <div className="lvr-lobby">
+          <h2 style={{ margin: '0 0 12px' }}>Luna Voice Party Rooms</h2>
+          <form onSubmit={handleCreateRoom} className="lvr-card lvr-form" style={{ marginBottom: 16 }}>
+            <h4 style={{ margin: 0 }}>Create New Room</h4>
+            <input
+              placeholder="Room name (e.g., Late Night Chill)"
+              value={newRoomForm.name}
+              onChange={(e) => setNewRoomForm({ ...newRoomForm, name: e.target.value })}
+              required
+            />
+            <div className="lvr-grid-2">
+              <select
+                value={newRoomForm.room_type}
+                onChange={(e) => setNewRoomForm({ ...newRoomForm, room_type: e.target.value })}
+              >
+                {ROOM_TYPES.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
+              </select>
+              <select
+                value={newRoomForm.seat_count}
+                onChange={(e) => setNewRoomForm({ ...newRoomForm, seat_count: Number(e.target.value) })}
+              >
+                {[4, 6, 8, 10, 12].map((n) => <option key={n} value={n}>{n} Mic Seats</option>)}
+              </select>
             </div>
-          )}
-        </div>
+            <button type="submit" className="lvr-btn-primary" disabled={creatingRoom}>
+              {creatingRoom ? 'Creating...' : 'Create & Enter Room'}
+            </button>
+          </form>
 
-        {!compact && (
-          <div className="wp-pod-name">
-            {isOccupied
-              ? occupant?.display_name || `User ${seatNum}`
-              : labelOverride || (isLocked ? 'Closed' : seatNum === 0 ? 'Host' : `Seat ${seatNum}`)}
+          <h4 style={{ margin: '0 0 8px', color: '#cbd5e1' }}>Active Rooms</h4>
+          {loading && <div className="lvr-note">Loading rooms...</div>}
+          <div className="lvr-list">
+            {lobbyRooms.map((r) => (
+              <div key={r.id} className="lvr-member-row" style={{ cursor: 'pointer' }} onClick={() => setActiveRoomId(r.id)}>
+                <div>
+                  <strong>{r.name}</strong>
+                  <div style={{ fontSize: 12, color: '#94a3b8' }}>
+                    ID: {r.room_code} · Lv.{r.room_level} · {r.room_type} · {r.seat_count} seats
+                  </div>
+                </div>
+                <button className="lvr-btn-sm">Join</button>
+              </div>
+            ))}
           </div>
-        )}
-      </button>
+        </div>
+      </div>
     );
-  };
+  }
 
-  const occupiedCount = seats.filter((s) => s.user_id).length;
-  const totalGiftCost = (selectedGift?.coin_cost || 0) * giftQty;
-  const bonusSeconds = (taskDone.follow ? 60 : 0) + (taskDone.gift ? 60 : 0) + (taskDone.msg ? 60 : 0);
-  const effectiveWatchSeconds = secondsInRoom + bonusSeconds;
+  if (loading && !bundle) {
+    return (
+      <div className="lvr-shell" style={{ background: ROOM_THEMES.midnight.bg, alignItems: 'center', justifyContent: 'center' }}>
+        <style>{SCOPED_CSS}</style>
+        <div>Loading Voice Room...</div>
+      </div>
+    );
+  }
+
+  if (error || !bundle) {
+    return (
+      <div className="lvr-shell" style={{ background: ROOM_THEMES.midnight.bg, alignItems: 'center', justifyContent: 'center', padding: 20 }}>
+        <style>{SCOPED_CSS}</style>
+        <div className="lvr-card" style={{ maxWidth: 420, textAlign: 'center' }}>
+          <div style={{ color: '#fca5a5', marginBottom: 10 }}>{error || 'Room unavailable'}</div>
+          <button className="lvr-btn-primary" onClick={loadRoom}>Retry</button>
+        </div>
+      </div>
+    );
+  }
+
+  const { room, seats, members, micRequests, messages, levels, auditLogs, profilesMap, isFollowing, isFavourite } = bundle;
+  const theme = ROOM_THEMES[room.background_theme] || ROOM_THEMES.midnight;
+  const canApproveMic = hasClientPermission(myMember, room, 'approve_mic');
+  const canLockSeats = hasClientPermission(myMember, room, 'lock_seats');
+  const canMute = hasClientPermission(myMember, room, 'mute_members');
+  const canKickSeat = hasClientPermission(myMember, room, 'remove_members');
+  const canManageChat = hasClientPermission(myMember, room, 'manage_chat');
+
+  const pinnedMsg = messages.find((m) => m.is_pinned);
+  const currentLvl = levels.find((l) => l.level === room.room_level) || { xp_required: 0 };
+  const nextLvl = levels.find((l) => l.level === room.room_level + 1);
+  const xpPct = nextLvl
+    ? Math.min(100, Math.round(((room.room_xp - currentLvl.xp_required) / Math.max(1, nextLvl.xp_required - currentLvl.xp_required)) * 100))
+    : 100;
 
   return (
-    <div className={`wp-room wp-mode-${roomMode}`}>
-      <div className="wp-bg" aria-hidden="true">
-        <div className="wp-neon-sign">LUNA CLUB</div>
-        <div className="wp-glow wp-glow-a" />
-        <div className="wp-glow wp-glow-b" />
-      </div>
+    <div className="lvr-shell" style={{ background: theme.bg }}>
+      <style>{SCOPED_CSS}</style>
 
-      {toast && <div className={`wp-toast wp-toast-${toast.type}`}>{toast.text}</div>}
+      {/* TOAST & LEVEL-UP CELEBRATION */}
+      {toast && (
+        <div className={`lvr-toast ${toast.isError ? 'err' : ''}`}>{toast.text}</div>
+      )}
+      {levelUpBanner && (
+        <div className="lvr-levelup-banner">
+          🎉 ROOM LEVEL UP! Lv.{levelUpBanner.prev} → Lv.{levelUpBanner.next}
+        </div>
+      )}
 
-      {/* Top Room Header */}
-      <header className="wp-header">
-        <div className="wp-room-info">
-          <div className="wp-room-badge">
-            <Radio size={15} />
+      {/* TOP BAR */}
+      <header className="lvr-topbar">
+        <div className="lvr-room-id-block">
+          <div className="lvr-room-avatar" style={{ borderColor: theme.accent }}>
+            {room.name.slice(0, 2).toUpperCase()}
           </div>
-          <div className="wp-room-texts">
-            <div className="wp-room-title">{roomTitle}</div>
-            <div className="wp-room-sub">
-              <span>{roomMode.charAt(0).toUpperCase() + roomMode.slice(1)}</span>
-              <span>•</span>
-              <span>ID: {roomCode}</span>
+          <div style={{ minWidth: 0 }}>
+            <div className="lvr-room-title">
+              <span>{room.name}</span>
+              <span className="lvr-badge" style={{ background: theme.accent }}>Lv.{room.room_level}</span>
+            </div>
+            <div className="lvr-room-sub">
+              <span>ID: {room.room_code}</span>
+              <span>· {members.filter((m) => !m.is_banned).length} members</span>
+              <div className="lvr-mini-xp"><div style={{ width: `${xpPct}%`, background: theme.accent }} /></div>
             </div>
           </div>
         </div>
 
-        <div className="wp-header-right">
+        <div className="lvr-top-actions">
           <button
-            className="wp-pill-btn wp-top-btn"
-            onClick={() => {
-              fetchLeaderboard();
-              setShowLeaderboard(true);
-            }}
-            title="Top Supporters"
-          >
-            <Trophy size={14} />
-            <span>{Math.max(onlineUsers.length, occupiedCount, 1)}</span>
-          </button>
-
-          {onMinimize && (
-            <button className="wp-circle-btn" onClick={onMinimize} title="Minimize">
-              <ChevronDown size={18} />
-            </button>
-          )}
-
-          <button
-            className="wp-circle-btn wp-exit-btn"
+            className={`lvr-icon-btn ${isFollowing ? 'active' : ''}`}
+            title="Follow Room"
             onClick={async () => {
-              if (mySeat) await handleLeaveSeat();
-              onLeave?.();
+              if (!user) return;
+              const next = await toggleFollowRoom(room.id, user.id, isFollowing);
+              showToast(next ? 'Following room' : 'Unfollowed room');
+              loadRoom();
             }}
-            title="Exit Room"
           >
-            <LogOut size={16} />
+            {isFollowing ? '★' : '☆'}
           </button>
+          <button
+            className={`lvr-icon-btn ${isFavourite ? 'active' : ''}`}
+            title="Favourite Room"
+            onClick={async () => {
+              if (!user) return;
+              const next = await toggleFavouriteRoom(room.id, user.id, isFavourite);
+              showToast(next ? 'Added to favourites' : 'Removed from favourites');
+              loadRoom();
+            }}
+          >
+            {isFavourite ? '♥' : '♡'}
+          </button>
+          <button className="lvr-icon-btn" title="Share Room Link" onClick={handleShare}>⤴</button>
+          <button className="lvr-icon-btn" title="Room Management Hub" onClick={() => setShowHub(true)}>⚙</button>
+          <button className="lvr-icon-btn lvr-danger" title="Leave Room" onClick={handleLeaveRoom}>✕</button>
         </div>
       </header>
 
-      {/* Top Floating Gift Ticker */}
-      {topTicker && (
-        <div className="wp-gift-ticker">
-          <span className="wp-ticker-emoji">{topTicker.giftEmoji}</span>
-          <span className="wp-ticker-qty">×{topTicker.quantity}</span>
-          <span className="wp-ticker-text">
-            <strong>{topTicker.senderName}</strong> sent <strong>{topTicker.giftName}</strong> to{' '}
-            <strong>{topTicker.receiverName}</strong>
-          </span>
-        </div>
-      )}
-
-      {/* MODE 1: NORMAL */}
-      {roomMode === 'normal' && (
-        <section className="wp-stage-normal">
-          <div className="wp-top-duo">
-            {renderMicPod(0, { large: true, labelOverride: 'Host' })}
-            {renderMicPod(1, { large: true, labelOverride: 'Co-Host' })}
+      {/* ANNOUNCEMENT & LOCKDOWN BANNERS */}
+      <div className="lvr-banners">
+        {room.announcement && (
+          <div className="lvr-announcement">📢 {room.announcement}</div>
+        )}
+        {(room.is_locked || room.mic_lockdown || room.chat_lockdown) && (
+          <div className="lvr-lock-banner">
+            🔒 Active Lockdowns:{' '}
+            {[room.is_locked && 'Entry', room.mic_lockdown && 'Mic Stage', room.chat_lockdown && 'Chat']
+              .filter(Boolean)
+              .join(' · ')}
           </div>
-          <div className="wp-grid-4">
-            {[2, 3, 4, 5, 6, 7, 8, 9].map((n) => renderMicPod(n))}
+        )}
+        {pinnedMsg && (
+          <div className="lvr-pinned">
+            📌 <strong>{resolveProfileName(profilesMap[pinnedMsg.user_id], pinnedMsg.user_id)}:</strong> {pinnedMsg.content}
           </div>
-        </section>
-      )}
+        )}
+      </div>
 
-      {/* MODE 2: ACQUAINT */}
-      {roomMode === 'acquaint' && (
-        <section className="wp-stage-acquaint">
-          <div className="wp-acq-bar">
-            <div className="wp-acq-steps">
-              {ACQUAINT_STEPS.map((st, idx) => (
-                <button
-                  key={st}
-                  className={`wp-acq-step ${acquaintStep === idx ? 'active' : ''}`}
-                  onClick={() => isHost && setAcquaintStep(idx)}
-                >
-                  {st}
-                </button>
-              ))}
-            </div>
+      {/* MICROPHONE STAGE */}
+      <section className="lvr-stage">
+        {seats.map((seat) => {
+          const occupantName = seat.user_id ? resolveProfileName(profilesMap[seat.user_id], seat.user_id) : null;
+          const occupantAvatar = seat.user_id ? resolveAvatar(profilesMap[seat.user_id]) : '';
+          const occupantMember = seat.user_id ? members.find((m) => m.user_id === seat.user_id) : null;
+          const roleColor = ROLE_META[occupantMember?.role]?.color || '#64748b';
+          const isSpeaking = Boolean(seat.user_id && !seat.is_muted);
+
+          return (
             <button
-              className="wp-acq-start"
-              onClick={() => {
-                if (occupiedCount < 2) {
-                  showToast('Less than 2 on mic. Cannot start the game', 'warn');
-                } else {
-                  const next = (acquaintStep + 1) % ACQUAINT_STEPS.length;
-                  setAcquaintStep(next);
-                  showToast(`Moved to ${ACQUAINT_STEPS[next]} phase!`, 'success');
-                }
-              }}
+              key={seat.seat_number}
+              className={`lvr-seat ${isSpeaking ? 'speaking' : ''} ${seat.is_locked ? 'locked' : ''}`}
+              onClick={() => setSelectedSeat(seat)}
             >
-              Start
+              <div className="lvr-seat-circle" style={{ borderColor: seat.user_id ? roleColor : 'rgba(255,255,255,0.16)' }}>
+                {seat.user_id ? (
+                  occupantAvatar ? (
+                    <img src={occupantAvatar} alt={occupantName} className="lvr-avatar-img" />
+                  ) : (
+                    <span>{occupantName.slice(0, 2).toUpperCase()}</span>
+                  )
+                ) : seat.is_locked ? (
+                  <span>🔒</span>
+                ) : (
+                  <span style={{ opacity: 0.65 }}>+</span>
+                )}
+                {seat.user_id && seat.is_muted && <span className="lvr-mute-dot">🔇</span>}
+              </div>
+              <div className="lvr-seat-label">
+                {occupantName || (seat.is_locked ? `Locked #${seat.seat_number}` : `Seat ${seat.seat_number}`)}
+              </div>
             </button>
-          </div>
-
-          <div className="wp-acq-arena">
-            <div className="wp-acq-heart-glow">💜</div>
-            <div className="wp-acq-grid">
-              {[0, 1, 2, 3, 4, 5].map((n) => renderMicPod(n))}
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* MODE 3: AUCTION */}
-      {roomMode === 'auction' && (
-        <section className="wp-stage-auction">
-          <div className="wp-auc-tabs">
-            <button
-              className={`wp-auc-tab ${auctionTab === 'bidding' ? 'active' : ''}`}
-              onClick={() => {
-                setAuctionTab('bidding');
-                postSystemNote('Owner switched the game to relationship bidding mode');
-              }}
-            >
-              Bidding
-            </button>
-            <button
-              className={`wp-auc-tab ${auctionTab === 'relationship' ? 'active' : ''}`}
-              onClick={() => {
-                setAuctionTab('relationship');
-                postSystemNote('Owner switched the game to relationship advancement mode');
-              }}
-            >
-              Relationship Advancement
-            </button>
-          </div>
-
-          <div className="wp-auc-top">
-            {renderMicPod(0, { labelOverride: 'Auctioneer' })}
-            <div className="wp-auc-spotlight">
-              {renderMicPod(1, { large: true, labelOverride: 'Empty' })}
-              <span className="wp-auc-note">
-                {auctionTab === 'bidding' ? 'Send gifts to bid' : 'Gift to advance bond'}
-              </span>
-            </div>
-            <button
-              className="wp-auc-meta-box"
-              onClick={() => {
-                fetchLeaderboard();
-                setShowLeaderboard(true);
-              }}
-            >
-              <Trophy size={15} />
-              <span>TOP</span>
-            </button>
-          </div>
-
-          <div className="wp-vip-capsule">
-            <span className="wp-vip-label">👑 VIP</span>
-            <div className="wp-vip-row">
-              {[2, 3, 4].map((n) => renderMicPod(n))}
-            </div>
-          </div>
-
-          <div className="wp-grid-5">
-            {[5, 6, 7, 8, 9].map((n) => renderMicPod(n, { compact: true }))}
-          </div>
-        </section>
-      )}
-
-      {/* MODE 4: VIDEO WATCH-TOGETHER */}
-      {roomMode === 'video' && (
-        <section className="wp-stage-video">
-          <div className="wp-video-box">
-            {videoId ? (
-              <>
-                <iframe
-                  className="wp-yt-iframe"
-                  src={`https://www.youtube.com/embed/${videoId}?autoplay=1&rel=0`}
-                  title={videoTitle || 'LUNA Watch Party'}
-                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                  allowFullScreen
-                />
-                <button className="wp-change-video-btn" onClick={() => setShowVideoPicker(true)}>
-                  <Youtube size={13} /> Change Video
-                </button>
-              </>
-            ) : (
-              <button className="wp-video-empty" onClick={() => setShowVideoPicker(true)}>
-                <Youtube size={34} />
-                <strong>Watch YouTube Together</strong>
-                <span>Tap to paste a YouTube link for everyone in this room</span>
-              </button>
-            )}
-          </div>
-
-          <div className="wp-grid-5">
-            {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => renderMicPod(n, { compact: true }))}
-          </div>
-        </section>
-      )}
-
-      {/* MODE 5: GAMES STAGE */}
-      {roomMode === 'games' && (
-        <section className="wp-stage-games">
-          <div className="wp-game-mic-strip">
-            {[0, 1, 2, 3, 4, 5, 6, 7].map((n) => renderMicPod(n, { compact: true }))}
-          </div>
-
-          <div className="wp-game-board">
-            <div className="wp-game-banner">
-              <span className="wp-game-icon">{activeGame.emoji}</span>
-              <div>
-                <div className="wp-game-name">{activeGame.name}</div>
-                <div className="wp-game-sub">{activeGame.tag} • Tap seats to join match</div>
-              </div>
-              <button className="wp-game-switch" onClick={() => setShowGridMenu(true)}>
-                Switch
-              </button>
-            </div>
-
-            <div className="wp-vs-arena">
-              <div className="wp-table-slot">
-                {seatsByNumber[0]?.user_id ? profilesMap[seatsByNumber[0].user_id]?.display_name : 'Empty'}
-              </div>
-              <div className="wp-table-slot">
-                {seatsByNumber[1]?.user_id ? profilesMap[seatsByNumber[1].user_id]?.display_name : 'Empty'}
-              </div>
-              <div className="wp-vs-center">VS</div>
-              <div className="wp-table-slot">
-                {seatsByNumber[2]?.user_id ? profilesMap[seatsByNumber[2].user_id]?.display_name : 'Empty'}
-              </div>
-              <div className="wp-table-slot">
-                {seatsByNumber[3]?.user_id ? profilesMap[seatsByNumber[3].user_id]?.display_name : 'Empty'}
-              </div>
-            </div>
-
-            <div className="wp-game-ctas">
-              <button
-                className="wp-btn-cyan"
-                onClick={() => {
-                  navigator.clipboard?.writeText(window.location.href).catch(() => {});
-                  showToast('Game invite link copied!');
-                }}
-              >
-                Invite Friends
-              </button>
-              <button
-                className="wp-btn-gold"
-                onClick={async () => {
-                  if (!mySeat) await handleToggleMic();
-                  setGameReady((r) => !r);
-                  showToast(gameReady ? 'Unready' : 'You are Ready!', 'success');
-                }}
-              >
-                {mySeat ? (gameReady ? 'Ready ✓' : 'Ready') : 'Sit Down'}
-              </button>
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* Floating Daily Treasure Box FAB */}
-      <button
-        className="wp-treasure-fab"
-        onClick={() => setShowTreasureModal(true)}
-        title="Daily Watch-Time Treasure Box"
-      >
-        <span className="wp-treasure-emoji">🎁</span>
-        <span className="wp-treasure-timer">
-          {effectiveWatchSeconds >= 60 ? 'Claim' : `${60 - effectiveWatchSeconds}s`}
-        </span>
-      </button>
-
-      {/* Live Translucent Chat Feed */}
-      <section className="wp-chat-zone">
-        <div className="wp-chat-list">
-          <div className="wp-system-note">
-            🔔 system: Welcome to {roomTitle}! Be respectful, take a mic pod, watch videos, or send gifts.
-          </div>
-
-          {messages.map((msg) => {
-            const authorId = msg[SCHEMA.msgUserCol];
-            const author = profilesMap[authorId];
-            const text = msg[SCHEMA.msgCol] || '';
-            const isSystem = text.startsWith('🔔');
-            const isGift = text.startsWith('🎁');
-
-            if (isSystem) {
-              return (
-                <div key={msg.id} className="wp-system-note">
-                  {text}
-                </div>
-              );
-            }
-
-            return (
-              <div key={msg.id} className={`wp-chat-bubble ${isGift ? 'is-gift' : ''}`}>
-                <button className="wp-chat-user" onClick={() => author && openProfileCard(author)}>
-                  <span className="wp-chat-lvl">Lv.{author?.level || 1}</span>
-                  <span>{author?.display_name || 'Member'}</span>
-                </button>
-                <span className="wp-chat-body">{text}</span>
-              </div>
-            );
-          })}
-          <div ref={chatEndRef} />
-        </div>
+          );
+        })}
       </section>
 
-      {showEmojiBar && (
-        <div className="wp-emoji-strip">
+      {/* LIVE CHAT FEED */}
+      <section className="lvr-chat">
+        {messages.length === 0 && (
+          <div className="lvr-sys-msg">{room.welcome_message || 'Welcome to the room! Say hello.'}</div>
+        )}
+        {messages.map((msg) => {
+          if (msg.message_type === 'level_up' || msg.message_type === 'system') {
+            return (
+              <div key={msg.id} className="lvr-sys-msg">
+                ✨ {msg.content}
+              </div>
+            );
+          }
+
+          const senderMember = members.find((m) => m.user_id === msg.user_id);
+          const roleMeta = ROLE_META[senderMember?.role] || ROLE_META.member;
+          const senderName = resolveProfileName(profilesMap[msg.user_id], msg.user_id);
+
+          return (
+            <div key={msg.id} className="lvr-msg">
+              <div className="lvr-msg-head">
+                <span className="lvr-badge" style={{ background: roleMeta.color }}>{roleMeta.label}</span>
+                {senderMember?.is_vip && <span className="lvr-badge" style={{ background: '#eab308', color: '#000' }}>VIP</span>}
+                <strong>{senderName}</strong>
+                <div className="lvr-msg-tools">
+                  <button onClick={() => setReplyTarget(msg)}>Reply</button>
+                  {canManageChat && (
+                    <>
+                      <button onClick={() => togglePinMessage(room.id, msg.id, msg.is_pinned)}>
+                        {msg.is_pinned ? 'Unpin' : 'Pin'}
+                      </button>
+                      <button onClick={() => deleteRoomMessage(msg.id)}>Del</button>
+                    </>
+                  )}
+                </div>
+              </div>
+              {msg.metadata?.replyPreview && (
+                <div className="lvr-reply-quote">↪ {msg.metadata.replyPreview}</div>
+              )}
+              <div className="lvr-msg-body">{msg.content}</div>
+            </div>
+          );
+        })}
+        <div ref={chatEndRef} />
+      </section>
+
+      {/* QUICK EMOJIS & BOTTOM NAVIGATION */}
+      <footer className="lvr-footer">
+        <div className="lvr-emoji-bar">
           {QUICK_EMOJIS.map((em) => (
-            <button key={em} onClick={() => setChatInput((prev) => prev + em)}>
-              {em}
-            </button>
+            <button key={em} onClick={() => handleSendChat(null, em)}>{em}</button>
           ))}
+          <span className="lvr-next-pill" title="Coming in Module 2">🎁 Gifts · Mod 2</span>
+          <span className="lvr-next-pill" title="Coming in Module 3">🎲 Games · Mod 3</span>
         </div>
-      )}
 
-      {/* Bottom Dock */}
-      <footer className="wp-dock">
-        <button
-          className={`wp-dock-icon ${speakerMuted ? 'is-off' : ''}`}
-          onClick={() => setSpeakerMuted((v) => !v)}
-          title="Speaker"
-        >
-          {speakerMuted ? <VolumeX size={18} /> : <Volume2 size={18} />}
-        </button>
+        {replyTarget && (
+          <div className="lvr-reply-bar">
+            <span>Replying to: {replyTarget.content.slice(0, 40)}</span>
+            <button onClick={() => setReplyTarget(null)}>✕</button>
+          </div>
+        )}
 
-        <button
-          className={`wp-dock-icon ${mySeat ? (mySeat.is_muted ? 'is-off' : 'is-live') : ''}`}
-          onClick={handleToggleMic}
-          title={mySeat ? (mySeat.is_muted ? 'Unmute Mic' : 'Mute Mic') : 'Join Mic'}
-        >
-          {mySeat && !mySeat.is_muted ? <Mic size={18} /> : <MicOff size={18} />}
-        </button>
-
-        <form className="wp-input-pill" onSubmit={handleSendChat}>
+        <form className="lvr-input-row" onSubmit={handleSendChat}>
           <input
-            type="text"
-            placeholder="Type..."
             value={chatInput}
             onChange={(e) => setChatInput(e.target.value)}
-            maxLength={240}
+            placeholder={room.chat_lockdown ? 'Chat lockdown active...' : 'Send a message...'}
           />
-          {chatInput.trim() ? (
-            <button type="submit" className="wp-send-mini">
-              <Send size={14} />
+          <button type="submit" className="lvr-btn-primary">Send</button>
+
+          {mySeat ? (
+            <button
+              type="button"
+              className={`lvr-icon-btn ${mySeat.is_muted ? 'lvr-danger' : 'active'}`}
+              title={mySeat.is_muted ? 'Unmute Mic' : 'Mute Mic'}
+              onClick={() => runSeatAction(mySeat.seat_number, mySeat.is_muted ? 'unmute' : 'mute')}
+            >
+              {mySeat.is_muted ? '🔇' : '🎤'}
             </button>
           ) : (
             <button
               type="button"
-              className="wp-emoji-trigger"
-              onClick={() => setShowEmojiBar((v) => !v)}
+              className="lvr-icon-btn"
+              title="Request Mic"
+              onClick={() => handleRequestMic(null)}
             >
-              <Smile size={18} />
+              ✋
             </button>
           )}
+
+          {canApproveMic && (
+            <button
+              type="button"
+              className="lvr-icon-btn"
+              title="Mic Requests Queue"
+              onClick={() => setShowRequests(true)}
+            >
+              📋{micRequests.length > 0 ? ` ${micRequests.length}` : ''}
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="lvr-icon-btn"
+            title="Members"
+            onClick={() => setShowMembers(true)}
+          >
+            👥
+          </button>
         </form>
-
-        <button className="wp-dock-gift" onClick={() => setShowGiftDrawer(true)} title="Gifts">
-          <Gift size={19} />
-        </button>
-
-        <button
-          className="wp-dock-icon"
-          onClick={() => setShowGridMenu(true)}
-          title="Room Modes & Tools"
-        >
-          <LayoutGrid size={18} />
-        </button>
       </footer>
 
-      {/* Fullscreen Luxury Gift Stage */}
-      {activeFullscreenGift && (
-        <div className="wp-fullscreen-fx" onClick={() => setActiveFullscreenGift(null)}>
-          {activeFullscreenGift.animationUrl ? (
-            <video
-              src={activeFullscreenGift.animationUrl}
-              autoPlay
-              playsInline
-              muted={!giftSoundsOn}
-              className="wp-fx-video"
-            />
-          ) : (
-            <div className="wp-fx-card">
-              <div className="wp-fx-emoji">{activeFullscreenGift.giftEmoji}</div>
-              <div className="wp-fx-title">{activeFullscreenGift.giftName}</div>
-              <div className="wp-fx-sub">
-                {activeFullscreenGift.senderName} → {activeFullscreenGift.receiverName} ×
-                {activeFullscreenGift.quantity}
-              </div>
+      {/* SEAT ACTION SHEET */}
+      {selectedSeat && (
+        <div className="lvr-modal-backdrop" onClick={() => setSelectedSeat(null)}>
+          <div className="lvr-sheet" onClick={(e) => e.stopPropagation()}>
+            <h4 style={{ margin: '0 0 10px' }}>
+              Seat #{selectedSeat.seat_number}{' '}
+              {selectedSeat.user_id
+                ? `— ${resolveProfileName(profilesMap[selectedSeat.user_id], selectedSeat.user_id)}`
+                : selectedSeat.is_locked
+                  ? '(Locked)'
+                  : '(Empty)'}
+            </h4>
+            <div className="lvr-list">
+              {!selectedSeat.user_id && !selectedSeat.is_locked && (
+                <button className="lvr-btn-primary" onClick={() => runSeatAction(selectedSeat.seat_number, 'take')}>
+                  Take Seat #{selectedSeat.seat_number}
+                </button>
+              )}
+              {!selectedSeat.user_id && selectedSeat.is_locked && (
+                <button className="lvr-btn-primary" onClick={() => handleRequestMic(selectedSeat.seat_number)}>
+                  Request Mic for Seat #{selectedSeat.seat_number}
+                </button>
+              )}
+              {selectedSeat.user_id === user?.id && (
+                <>
+                  <button
+                    className="lvr-btn-sm"
+                    onClick={() => runSeatAction(selectedSeat.seat_number, selectedSeat.is_muted ? 'unmute' : 'mute')}
+                  >
+                    {selectedSeat.is_muted ? 'Unmute My Mic' : 'Mute My Mic'}
+                  </button>
+                  <button className="lvr-btn-sm lvr-danger" onClick={() => runSeatAction(selectedSeat.seat_number, 'leave')}>
+                    Leave Microphone
+                  </button>
+                </>
+              )}
+              {selectedSeat.user_id && selectedSeat.user_id !== user?.id && canMute && (
+                <button
+                  className="lvr-btn-sm"
+                  onClick={() => runSeatAction(selectedSeat.seat_number, selectedSeat.is_muted ? 'unmute' : 'mute')}
+                >
+                  {selectedSeat.is_muted ? 'Unmute Speaker' : 'Mute Speaker'}
+                </button>
+              )}
+              {selectedSeat.user_id && selectedSeat.user_id !== user?.id && canKickSeat && (
+                <button className="lvr-btn-sm lvr-danger" onClick={() => runSeatAction(selectedSeat.seat_number, 'kick')}>
+                  Remove Speaker From Seat
+                </button>
+              )}
+              {canLockSeats && (
+                <button
+                  className="lvr-btn-sm"
+                  onClick={() => runSeatAction(selectedSeat.seat_number, selectedSeat.is_locked ? 'unlock' : 'lock')}
+                >
+                  {selectedSeat.is_locked ? 'Unlock Seat' : 'Lock Seat'}
+                </button>
+              )}
+              <button className="lvr-btn-sm" onClick={() => setSelectedSeat(null)}>Close</button>
             </div>
-          )}
+          </div>
         </div>
       )}
 
-      {/* Room Modes & Functions Grid Sheet */}
-      {showGridMenu && (
-        <div className="wp-backdrop" onClick={() => setShowGridMenu(false)}>
-          <div className="wp-sheet" onClick={(e) => e.stopPropagation()}>
-            <div className="wp-sheet-bar" />
-            <div className="wp-sheet-section-title">Room mode</div>
-            <div className="wp-mode-row">
-              {ROOM_MODES.map((m) => {
-                const Icon = m.icon;
-                const isCurrent = roomMode === m.id;
-                return (
-                  <button
-                    key={m.id}
-                    className={`wp-mode-tile ${isCurrent ? 'active' : ''}`}
-                    onClick={() => {
-                      if (!isHost) {
-                        showToast('Only the Room Host can switch modes', 'warn');
-                        return;
-                      }
-                      if (isCurrent) {
-                        setShowGridMenu(false);
-                        return;
-                      }
-                      setPendingModeSwitch(m.id);
-                    }}
-                  >
-                    <span className="wp-mode-icon" style={{ color: m.color }}>
-                      <Icon size={22} />
-                    </span>
-                    <span>{m.label}</span>
-                  </button>
-                );
-              })}
+      {/* MIC REQUEST QUEUE DRAWER */}
+      {showRequests && (
+        <div className="lvr-modal-backdrop" onClick={() => setShowRequests(false)}>
+          <div className="lvr-sheet" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10 }}>
+              <h4 style={{ margin: 0 }}>Mic Request Queue ({micRequests.length})</h4>
+              <button className="lvr-icon-btn" onClick={() => setShowRequests(false)}>✕</button>
             </div>
-
-            {roomMode === 'games' && (
-              <>
-                <div className="wp-sheet-section-title">Please select a game</div>
-                <div className="wp-mini-game-row">
-                  {MINI_GAMES.map((g) => (
+            {micRequests.length === 0 && <div className="lvr-note">No pending mic requests.</div>}
+            <div className="lvr-list">
+              {micRequests.map((req) => (
+                <div key={req.id} className="lvr-member-row">
+                  <div>
+                    <strong>{resolveProfileName(profilesMap[req.user_id], req.user_id)}</strong>
+                    {req.is_priority && <span className="lvr-badge" style={{ background: '#eab308', color: '#000', marginLeft: 6 }}>VIP Priority</span>}
+                    {req.preferred_seat && <div style={{ fontSize: 11, color: '#94a3b8' }}>Requested Seat #{req.preferred_seat}</div>}
+                  </div>
+                  <div className="lvr-row-actions">
                     <button
-                      key={g.id}
-                      className={`wp-mini-game-card ${activeGame.id === g.id ? 'active' : ''}`}
-                      onClick={() => {
-                        setActiveGame(g);
-                        setShowGridMenu(false);
-                        showToast(`Selected ${g.name}`);
+                      className="lvr-btn-sm"
+                      onClick={async () => {
+                        try {
+                          await handleMicRequest(req.id, 'approved');
+                          showToast('Approved & placed on seat');
+                          loadRoom();
+                        } catch (err) {
+                          showToast(err.message, true);
+                        }
                       }}
                     >
-                      <span className="wp-mini-game-emoji">{g.emoji}</span>
-                      <span>{g.name}</span>
+                      Accept
                     </button>
-                  ))}
-                </div>
-              </>
-            )}
-
-            <div className="wp-sheet-section-title">Room function</div>
-            <div className="wp-func-grid">
-              <button
-                onClick={() => {
-                  navigator.clipboard?.writeText(window.location.href).catch(() => {});
-              <button 
-                onClick={() => { 
-                  setShowGridMenu(false);
-                  setShowRoomHub(true); }}>
-  <Star size={19} />
-  <span>Room Hub</span>
-</button>    
-                  showToast('Invite link copied!');
-                  setShowGridMenu(false);
-                }}
-              >
-                <Share2 size={19} />
-                <span>Invite Friends</span>
-              </button>
-              <button
-                onClick={() => {
-                  setGiftSoundsOn((v) => !v);
-                  showToast(giftSoundsOn ? 'Gift sounds muted' : 'Gift sounds on');
-                }}
-              >
-                <Volume2 size={19} />
-                <span>{giftSoundsOn ? 'Sounds On' : 'Sounds Off'}</span>
-              </button>
-              <button
-                onClick={() => {
-                  setShowGridMenu(false);
-                  setShowVideoPicker(true);
-                }}
-              >
-                <Youtube size={19} />
-                <span>Watch Video</span>
-              </button>
-              <button
-                onClick={() => {
-                  setShowGridMenu(false);
-                  setShowTreasureModal(true);
-                }}
-              >
-                <Star size={19} />
-                <span>Daily Tasks</span>
-              </button>
-              {mySeat && (
-                <button
-                  onClick={async () => {
-                    await handleLeaveSeat();
-                    setShowGridMenu(false);
-                    showToast('Stepped down from mic');
-                  }}
-                >
-                  <MicOff size={19} />
-                  <span>Leave Mic</span>
-                </button>
-              )}
-              <button
-                onClick={() => {
-                  showToast('Room reported to moderators');
-                  setShowGridMenu(false);
-                }}
-              >
-                <Flag size={19} />
-                <span>Report</span>
-              </button>
-              <button
-                onClick={async () => {
-                  if (mySeat) await handleLeaveSeat();
-                  onLeave?.();
-                }}
-              >
-                <LogOut size={19} />
-                <span>Exit Room</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Mode Switch Confirmation Dialog */}
-      {pendingModeSwitch && (
-        <div className="wp-backdrop wp-center-modal" onClick={() => setPendingModeSwitch(null)}>
-          <div className="wp-confirm-box" onClick={(e) => e.stopPropagation()}>
-            <p>By switching the mode all the players using the mic will stand up. Switch it anyway?</p>
-            <div className="wp-confirm-actions">
-              <button className="wp-btn-ghost" onClick={() => setPendingModeSwitch(null)}>
-                Cancel
-              </button>
-              <button className="wp-btn-cyan" onClick={() => confirmModeSwitch(pendingModeSwitch)}>
-                Confirm
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* YouTube Paste-Link Picker */}
-      {showVideoPicker && (
-        <div className="wp-backdrop" onClick={() => setShowVideoPicker(false)}>
-          <div className="wp-sheet" onClick={(e) => e.stopPropagation()}>
-            <div className="wp-sheet-head">
-              <div className="wp-sheet-title">
-                <Youtube size={18} color="#EF4444" />
-                <span>YouTube Watch Party</span>
-              </div>
-              <button className="wp-close-x" onClick={() => setShowVideoPicker(false)}>
-                <X size={17} />
-              </button>
-            </div>
-
-            <form className="wp-yt-form" onSubmit={handleAddYouTubeVideo}>
-              <div className="wp-yt-input-row">
-                <Link2 size={16} />
-                <input
-                  type="text"
-                  placeholder="Paste YouTube link (youtube.com / youtu.be)..."
-                  value={videoUrlInput}
-                  onChange={(e) => setVideoUrlInput(e.target.value)}
-                />
-              </div>
-              <button type="submit" className="wp-btn-pink-full">
-                Play for Everyone in Room
-              </button>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* 4-Column Gift Store Drawer */}
-      {showGiftDrawer && (
-        <div className="wp-backdrop" onClick={() => setShowGiftDrawer(false)}>
-          <div className="wp-sheet wp-gift-sheet" onClick={(e) => e.stopPropagation()}>
-            <div className="wp-gift-tabs">
-              {GIFT_TABS.map((t) => (
-                <button
-                  key={t}
-                  className={`wp-gift-tab ${giftTab === t ? 'active' : ''}`}
-                  onClick={() => setGiftTab(t)}
-                >
-                  {t}
-                </button>
-              ))}
-              <button className="wp-close-x" onClick={() => setShowGiftDrawer(false)}>
-                <X size={16} />
-              </button>
-            </div>
-
-            <div className="wp-recip-strip">
-              <span className="wp-recip-lbl">To:</span>
-              {giftRecipients.length === 0 ? (
-                <span className="wp-recip-warn">Wait for another player to join a seat</span>
-              ) : (
-                giftRecipients.map((r) => (
-                  <button
-                    key={r.userId}
-                    className={`wp-recip-chip ${giftRecipientId === r.userId ? 'active' : ''}`}
-                    onClick={() => setGiftRecipientId(r.userId)}
-                  >
-                    {r.profile?.display_name || 'Member'}
-                  </button>
-                ))
-              )}
-            </div>
-
-            {selectedGift && (
-              <div className="wp-gift-perk-line">
-                Charm +{selectedGift.charm_value * giftQty} • Receiver Coin Return{' '}
-                {Math.round((selectedGift.return_rate || 0.3) * 100)}%
-              </div>
-            )}
-
-            <div className="wp-gift-grid-4">
-              {filteredGifts.map((g) => (
-                <button
-                  key={g.id}
-                  className={`wp-gift-cell ${selectedGift?.id === g.id ? 'selected' : ''}`}
-                  onClick={() => setSelectedGift(g)}
-                >
-                  {g.category !== 'classic' && (
-                    <span className={`wp-ribbon wp-ribbon-${g.category}`}>
-                      {g.category === 'lucky' ? 'Lucky' : g.category === 'luxury' ? 'Luxury' : 'Limited'}
-                    </span>
-                  )}
-                  <div className="wp-gift-emoji">{g.icon_emoji}</div>
-                  <div className="wp-gift-label">{g.name}</div>
-                  <div className="wp-gift-cost">
-                    <Coins size={10} /> {g.coin_cost.toLocaleString()}
-                  </div>
-                </button>
-              ))}
-            </div>
-
-            <div className="wp-gift-bar">
-              <div className="wp-wallet-chip">
-                <Coins size={14} />
-                <span>{(profile?.coins ?? 0).toLocaleString()}</span>
-              </div>
-
-              <div className="wp-qty-pills">
-                {GIFT_QTYS.map((q) => (
-                  <button
-                    key={q}
-                    className={giftQty === q ? 'active' : ''}
-                    onClick={() => setGiftQty(q)}
-                  >
-                    {q}
-                  </button>
-                ))}
-              </div>
-
-              <button
-                className="wp-send-pink"
-                disabled={
-                  !selectedGift ||
-                  !giftRecipientId ||
-                  sendingGift ||
-                  (profile?.coins ?? 0) < totalGiftCost
-                }
-                onClick={handleSendGift}
-              >
-                {sendingGift ? '...' : 'Send'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Daily Task & 8 Treasure Boxes Modal */}
-      {showTreasureModal && (
-        <div className="wp-backdrop" onClick={() => setShowTreasureModal(false)}>
-          <div className="wp-sheet" onClick={(e) => e.stopPropagation()}>
-            <div className="wp-sheet-head">
-              <div className="wp-sheet-title">
-                <Sparkles size={18} color="#FACC15" />
-                <span>Daily Task</span>
-              </div>
-              <button className="wp-close-x" onClick={() => setShowTreasureModal(false)}>
-                <X size={16} />
-              </button>
-            </div>
-
-            <p className="wp-treasure-sub">
-              Watching for some time in the Voice Room opens Treasure Boxes. Each task cuts countdown by 1 minute!
-            </p>
-
-            <div className="wp-box-grid">
-              {TREASURE_BOXES.map((box) => {
-                const claimed = Boolean(claimedBoxes[box.idx]);
-                const needSec = box.minutes * 60;
-                const ready = effectiveWatchSeconds >= needSec;
-                const remain = Math.max(0, needSec - effectiveWatchSeconds);
-                const mm = String(Math.floor(remain / 60)).padStart(2, '0');
-                const ss = String(remain % 60).padStart(2, '0');
-
-                return (
-                  <div key={box.idx} className={`wp-box-card ${ready && !claimed ? 'is-ready' : ''}`}>
-                    <div className="wp-box-chest">{claimed ? '✅' : box.vip ? '👑' : '🧰'}</div>
-                    <div className="wp-box-coins">+{box.reward} 🪙</div>
                     <button
-                      className={`wp-box-btn ${claimed ? 'done' : ready ? 'claim' : ''}`}
-                      disabled={claimed || !ready || claimingBox === box.idx}
-                      onClick={() => handleClaimTreasure(box)}
+                      className="lvr-btn-sm lvr-danger"
+                      onClick={async () => {
+                        await handleMicRequest(req.id, 'rejected');
+                        showToast('Request rejected');
+                        loadRoom();
+                      }}
                     >
-                      {claimed ? 'Done' : ready ? 'Claim' : `${mm}:${ss}`}
+                      Reject
                     </button>
                   </div>
-                );
-              })}
-            </div>
-
-            <div className="wp-task-list">
-              <div className="wp-task-row">
-                <span>⭐ Follow a Host or Player</span>
-                <button
-                  className={taskDone.follow ? 'is-done' : ''}
-                  onClick={() => {
-                    if (!taskDone.follow && hostId && hostId !== myId) handleToggleFollow(hostId);
-                    else setTaskDone((t) => ({ ...t, follow: true }));
-                  }}
-                >
-                  {taskDone.follow ? 'Done' : 'Go'}
-                </button>
-              </div>
-              <div className="wp-task-row">
-                <span>🎁 Send Gift for One Time</span>
-                <button
-                  className={taskDone.gift ? 'is-done' : ''}
-                  onClick={() => {
-                    setShowTreasureModal(false);
-                    setShowGiftDrawer(true);
-                  }}
-                >
-                  {taskDone.gift ? 'Done' : 'Go'}
-                </button>
-              </div>
-              <div className="wp-task-row">
-                <span>💬 Send Message for One Time</span>
-                <button
-                  className={taskDone.msg ? 'is-done' : ''}
-                  onClick={() => setShowTreasureModal(false)}
-                >
-                  {taskDone.msg ? 'Done' : 'Go'}
-                </button>
-              </div>
+                </div>
+              ))}
             </div>
           </div>
         </div>
       )}
 
-      {/* Host Empty Seat Action Sheet */}
-      {seatActionSheet && (
-        <div className="wp-backdrop" onClick={() => setSeatActionSheet(null)}>
-          <div className="wp-action-sheet" onClick={(e) => e.stopPropagation()}>
-            <button onClick={() => handleHostSeatOp('take', seatActionSheet.seat, seatActionSheet.seatNum)}>
-              Take Seat #{seatActionSheet.seatNum}
-            </button>
-            <button onClick={() => handleHostSeatOp('toggle_lock', seatActionSheet.seat, seatActionSheet.seatNum)}>
-              {seatActionSheet.seat?.is_locked ? 'Open Seat' : 'Close Seat'}
-            </button>
-            <button onClick={() => handleHostSeatOp('invite', seatActionSheet.seat, seatActionSheet.seatNum)}>
-              Invite
-            </button>
-            <button className="wp-cancel-row" onClick={() => setSeatActionSheet(null)}>
-              Cancel
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Rich Profile Popup Card */}
-      {profilePopup && (
-        <div className="wp-backdrop wp-center-modal" onClick={() => setProfilePopup(null)}>
-          <div className="wp-profile-card" onClick={(e) => e.stopPropagation()}>
-            <div className="wp-profile-banner">
-              <button className="wp-close-x wp-card-x" onClick={() => setProfilePopup(null)}>
-                <X size={16} />
-              </button>
-              <div className="wp-banner-badges">
-                <span>Lv.{profilePopup.profile?.level || 1}</span>
-                <span>🔥 {formatCompact(profilePopup.profile?.charm || 0)}</span>
-              </div>
+      {/* MEMBERS QUICK DRAWER */}
+      {showMembers && (
+        <div className="lvr-modal-backdrop" onClick={() => setShowMembers(false)}>
+          <div className="lvr-sheet" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10 }}>
+              <h4 style={{ margin: 0 }}>Room Members ({members.length})</h4>
+              <button className="lvr-icon-btn" onClick={() => setShowMembers(false)}>✕</button>
             </div>
-
-            <div className="wp-profile-body">
-              <div className="wp-profile-row">
-                <div className={`wp-pop-avatar ${getFrameClass(profilePopup.profile?.active_frame_id)}`}>
-                  {profilePopup.profile?.avatar_url ? (
-                    <img src={profilePopup.profile.avatar_url} alt={profilePopup.profile.display_name} />
-                  ) : (
-                    <span>{(profilePopup.profile?.display_name || 'U').slice(0, 1).toUpperCase()}</span>
+            <div className="lvr-list" style={{ maxHeight: 340, overflowY: 'auto' }}>
+              {members.map((m) => (
+                <div key={m.user_id} className="lvr-member-row">
+                  <div>
+                    <strong>{resolveProfileName(profilesMap[m.user_id], m.user_id)}</strong>{' '}
+                    <span className="lvr-badge" style={{ background: ROLE_META[m.role]?.color || '#64748b' }}>
+                      {ROLE_META[m.role]?.label || 'Member'}
+                    </span>
+                  </div>
+                  {canApproveMic && (
+                    <button className="lvr-btn-sm" onClick={() => { setShowMembers(false); setShowHub(true); }}>
+                      Manage
+                    </button>
                   )}
                 </div>
-
-                <div className="wp-pop-meta">
-                  <h3>{profilePopup.profile?.display_name || 'LUNA Player'}</h3>
-                  <button
-                    className="wp-id-copy"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(profilePopup.profile?.user_code || '').catch(() => {});
-                      setCopiedId(true);
-                      setTimeout(() => setCopiedId(false), 1500);
-                    }}
-                  >
-                    <span>ID: {profilePopup.profile?.user_code || 'LUNA'}</span>
-                    {copiedId ? <Check size={12} /> : <Copy size={12} />}
-                  </button>
-                </div>
-              </div>
-
-              {popupCharms.length > 0 && (
-                <div className="wp-pop-charm-row">
-                  {popupCharms.slice(0, 4).map((c) => (
-                    <span key={c.id} className="wp-charm-pill">
-                      {c.icon_emoji} {c.name}
-                    </span>
-                  ))}
-                </div>
-              )}
-
-              {profilePopup.profile?.id !== myId && (
-                <div className="wp-pop-circle-actions">
-                  <button
-                    className="wp-pop-btn-blue"
-                    onClick={() => handleToggleFollow(profilePopup.profile.id)}
-                  >
-                    {followingMap[profilePopup.profile.id] ? <UserCheck size={19} /> : <UserPlus size={19} />}
-                    <span>{followingMap[profilePopup.profile.id] ? 'Following' : 'Follow'}</span>
-                  </button>
-                  <button
-                    className="wp-pop-btn-pink"
-                    onClick={() => {
-                      setGiftRecipientId(profilePopup.profile.id);
-                      setProfilePopup(null);
-                      setShowGiftDrawer(true);
-                    }}
-                  >
-                    <Gift size={19} />
-                    <span>Send Gift</span>
-                  </button>
-                </div>
-              )}
-
-              {isHost && profilePopup.seat && profilePopup.profile?.id !== myId && (
-                <div className="wp-host-strip">
-                  <button onClick={() => handleHostSeatOp('mute', profilePopup.seat, profilePopup.seatNum)}>
-                    {profilePopup.seat.is_muted ? 'Unmute' : 'Mute'}
-                  </button>
-                  <button onClick={() => handleHostSeatOp('kick', profilePopup.seat, profilePopup.seatNum)}>
-                    Move Off Mic
-                  </button>
-                  <button onClick={() => handleHostSeatOp('toggle_lock', profilePopup.seat, profilePopup.seatNum)}>
-                    Close Seat
-                  </button>
-                </div>
-              )}
+              ))}
             </div>
           </div>
         </div>
       )}
 
-      {/* Room Top Supporters Leaderboard */}
-      {showLeaderboard && (
-        <div className="wp-backdrop" onClick={() => setShowLeaderboard(false)}>
-          <div className="wp-sheet" onClick={(e) => e.stopPropagation()}>
-            <div className="wp-sheet-head">
-              <div className="wp-sheet-title">
-                <Trophy size={18} color="#FACC15" />
-                <span>Room Top Supporters</span>
-              </div>
-              <button className="wp-close-x" onClick={() => setShowLeaderboard(false)}>
-                <X size={16} />
-              </button>
-            </div>
-
-            {leaderboardRows.length === 0 ? (
-              <div className="wp-lb-empty">No gifts sent in this room yet. Be the first #1 supporter!</div>
-            ) : (
-              <div className="wp-lb-list">
-                {leaderboardRows.map((row, idx) => {
-                  const p = profilesMap[row.userId];
-                  return (
-                    <div key={row.userId} className="wp-lb-row">
-                      <span className={`wp-lb-rank r-${idx + 1}`}>#{idx + 1}</span>
-                      <div className="wp-lb-name">{p?.display_name || 'Member'}</div>
-                      <div className="wp-lb-coins">🪙 {row.totalCoins.toLocaleString()}</div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
- )}
-
-      {showRoomHub && (
+      {/* FULL ROOM MANAGEMENT HUB */}
+      {showHub && (
         <RoomManagementHub
-          roomId={roomId}
-          myId={myId}
-          isOwner={isHost}
-          onClose={() => setShowRoomHub(false)}
-          onRoomUpdated={() => fetchSeats()}
+          room={room}
+          members={members}
+          myMember={myMember}
+          levels={levels}
+          auditLogs={auditLogs}
+          profilesMap={profilesMap}
+          onClose={() => setShowHub(false)}
+          onRefresh={loadRoom}
           onToast={showToast}
-          a11y={a11y}
-          onUpdateA11y={setA11y}
         />
       )}
     </div>
   );
-} 
+}
+
+const SCOPED_CSS = `
+.lvr-shell { min-height: 100vh; display: flex; flex-direction: column; color: #f8fafc; font-family: system-ui, -apple-system, sans-serif; position: relative; }
+.lvr-lobby { max-width: 560px; margin: 0 auto; width: 100%; }
+.lvr-topbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 14px; background: rgba(15,23,42,0.7); backdrop-filter: blur(12px); border-bottom: 1px solid rgba(255,255,255,0.08); }
+.lvr-room-id-block { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.lvr-room-avatar { width: 42px; height: 42px; border-radius: 14px; border: 2px solid #8b5cf6; background: rgba(255,255,255,0.08); display: grid; place-items: center; font-weight: 700; flex-shrink: 0; }
+.lvr-room-title { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lvr-room-sub { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #94a3b8; margin-top: 2px; }
+.lvr-mini-xp { width: 54px; height: 5px; background: rgba(255,255,255,0.12); border-radius: 99px; overflow: hidden; }
+.lvr-mini-xp > div { height: 100%; transition: width 0.3s ease; }
+.lvr-top-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.lvr-icon-btn { background: rgba(255,255,255,0.08); color: #f8fafc; border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; padding: 7px 10px; cursor: pointer; font-size: 13px; }
+.lvr-icon-btn.active { background: #8b5cf6; border-color: #a78bfa; }
+.lvr-banners { padding: 6px 14px 0; display: flex; flex-direction: column; gap: 5px; }
+.lvr-announcement { background: rgba(139,92,246,0.18); border: 1px solid rgba(139,92,246,0.35); padding: 6px 10px; border-radius: 10px; font-size: 12px; }
+.lvr-lock-banner { background: rgba(239,68,68,0.2); border: 1px solid rgba(239,68,68,0.45); padding: 6px 10px; border-radius: 10px; font-size: 12px; color: #fecaca; }
+.lvr-pinned { background: rgba(245,158,11,0.16); border: 1px solid rgba(245,158,11,0.35); padding: 6px 10px; border-radius: 10px; font-size: 12px; }
+.lvr-stage { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; padding: 14px; max-width: 720px; width: 100%; margin: 0 auto; box-sizing: border-box; }
+.lvr-seat { background: transparent; border: none; color: inherit; display: flex; flex-direction: column; align-items: center; gap: 6px; cursor: pointer; padding: 4px; }
+.lvr-seat-circle { width: 64px; height: 64px; border-radius: 50%; border: 2px solid rgba(255,255,255,0.18); background: rgba(15,23,42,0.65); display: grid; place-items: center; font-weight: 700; font-size: 18px; position: relative; overflow: visible; transition: transform 0.15s ease, box-shadow 0.2s ease; }
+.lvr-seat.speaking .lvr-seat-circle { box-shadow: 0 0 0 4px rgba(139,92,246,0.32); }
+.lvr-seat:hover .lvr-seat-circle { transform: translateY(-2px); }
+.lvr-avatar-img { width: 100%; height: 100%; object-fit: cover; border-radius: 50%; }
+.lvr-mute-dot { position: absolute; bottom: -2px; right: -2px; background: #ef4444; border-radius: 50%; font-size: 11px; padding: 2px 4px; }
+.lvr-seat-label { font-size: 11px; color: #e2e8f0; max-width: 78px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lvr-chat { flex: 1; overflow-y: auto; padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; max-width: 720px; width: 100%; margin: 0 auto; box-sizing: border-box; }
+.lvr-msg { background: rgba(15,23,42,0.58); border: 1px solid rgba(255,255,255,0.06); border-radius: 12px; padding: 8px 10px; }
+.lvr-msg-head { display: flex; align-items: center; gap: 6px; font-size: 12px; margin-bottom: 3px; flex-wrap: wrap; }
+.lvr-msg-tools { margin-left: auto; display: flex; gap: 6px; }
+.lvr-msg-tools button { background: none; border: none; color: #94a3b8; font-size: 11px; cursor: pointer; padding: 0; }
+.lvr-msg-body { font-size: 13px; color: #f1f5f9; word-break: break-word; }
+.lvr-reply-quote { font-size: 11px; color: #94a3b8; border-left: 2px solid #8b5cf6; padding-left: 6px; margin-bottom: 4px; }
+.lvr-sys-msg { text-align: center; font-size: 12px; color: #cbd5e1; background: rgba(255,255,255,0.06); padding: 6px 10px; border-radius: 99px; align-self: center; }
+.lvr-footer { background: rgba(15,23,42,0.86); backdrop-filter: blur(12px); border-top: 1px solid rgba(255,255,255,0.08); padding: 8px 12px 12px; }
+.lvr-emoji-bar { display: flex; gap: 6px; align-items: center; overflow-x: auto; padding-bottom: 8px; max-width: 720px; margin: 0 auto; }
+.lvr-emoji-bar button { background: rgba(255,255,255,0.08); border: none; border-radius: 8px; padding: 4px 8px; cursor: pointer; font-size: 14px; }
+.lvr-next-pill { margin-left: 4px; font-size: 11px; color: #94a3b8; background: rgba(255,255,255,0.05); border: 1px dashed rgba(255,255,255,0.16); padding: 3px 8px; border-radius: 99px; white-space: nowrap; }
+.lvr-reply-bar { display: flex; justify-content: space-between; font-size: 12px; color: #cbd5e1; background: rgba(139,92,246,0.2); padding: 4px 10px; border-radius: 8px; max-width: 720px; margin: 0 auto 6px; }
+.lvr-reply-bar button { background: none; border: none; color: #fff; cursor: pointer; }
+.lvr-input-row { display: flex; gap: 6px; max-width: 720px; margin: 0 auto; }
+.lvr-input-row input { flex: 1; background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14); color: #fff; border-radius: 10px; padding: 9px 12px; font-size: 14px; min-width: 0; }
+.lvr-badge { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 99px; color: #fff; text-transform: uppercase; letter-spacing: 0.03em; }
+.lvr-btn-primary { background: linear-gradient(135deg, #8b5cf6, #6366f1); color: #fff; border: none; border-radius: 10px; padding: 9px 14px; font-weight: 600; cursor: pointer; }
+.lvr-btn-sm { background: rgba(255,255,255,0.1); color: #f8fafc; border: 1px solid rgba(255,255,255,0.14); border-radius: 8px; padding: 6px 10px; font-size: 12px; cursor: pointer; }
+.lvr-danger { background: rgba(239,68,68,0.25) !important; border-color: rgba(239,68,68,0.5) !important; color: #fecaca !important; }
+.lvr-modal-backdrop { position: fixed; inset: 0; background: rgba(2,6,23,0.72); display: flex; align-items: flex-end; justify-content: center; z-index: 60; padding: 12px; }
+.lvr-modal, .lvr-sheet { background: #0f172a; border: 1px solid rgba(255,255,255,0.12); border-radius: 18px; width: 100%; max-width: 560px; max-height: 86vh; display: flex; flex-direction: column; overflow: hidden; }
+.lvr-sheet { padding: 16px; }
+.lvr-modal-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; border-bottom: 1px solid rgba(255,255,255,0.08); }
+.lvr-tabs { display: flex; gap: 6px; overflow-x: auto; padding: 10px 16px; border-bottom: 1px solid rgba(255,255,255,0.08); }
+.lvr-tabs button { background: rgba(255,255,255,0.06); color: #cbd5e1; border: none; border-radius: 8px; padding: 6px 11px; font-size: 12px; cursor: pointer; white-space: nowrap; }
+.lvr-tabs button.active { background: #8b5cf6; color: #fff; font-weight: 600; }
+.lvr-modal-body { padding: 16px; overflow-y: auto; }
+.lvr-form { display: flex; flex-direction: column; gap: 10px; }
+.lvr-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #cbd5e1; }
+.lvr-form input, .lvr-form select, .lvr-form textarea, .lvr-member-row select { background: #1e293b; border: 1px solid rgba(255,255,255,0.14); color: #f8fafc; border-radius: 8px; padding: 8px 10px; font-size: 13px; }
+.lvr-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.lvr-list { display: flex; flex-direction: column; gap: 8px; }
+.lvr-card { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.1); border-radius: 12px; padding: 12px; }
+.lvr-member-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 9px 10px; flex-wrap: wrap; }
+.lvr-row-actions { display: flex; gap: 6px; align-items: center; }
+.lvr-perm-grid { display: grid; grid-template-columns: 1fr; gap: 6px; max-height: 220px; overflow-y: auto; }
+.lvr-checkbox-row { display: flex !important; flex-direction: row !important; align-items: center; gap: 8px; font-size: 13px; color: #e2e8f0; cursor: pointer; }
+.lvr-xp-bar { height: 8px; background: rgba(255,255,255,0.12); border-radius: 99px; overflow: hidden; }
+.lvr-xp-fill { height: 100%; background: linear-gradient(90deg, #8b5cf6, #ec4899); }
+.lvr-level-list { display: flex; flex-direction: column; gap: 6px; max-height: 300px; overflow-y: auto; }
+.lvr-level-row { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 8px; background: rgba(255,255,255,0.03); font-size: 13px; opacity: 0.7; }
+.lvr-level-row.unlocked { opacity: 1; background: rgba(139,92,246,0.14); border: 1px solid rgba(139,92,246,0.3); }
+.lvr-audit-row { background: rgba(255,255,255,0.04); border-radius: 8px; padding: 8px 10px; font-size: 12px; }
+.lvr-note { font-size: 12px; color: #94a3b8; background: rgba(255,255,255,0.05); padding: 10px; border-radius: 10px; }
+.lvr-toast { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); background: #10b981; color: #052e16; font-weight: 700; padding: 8px 14px; border-radius: 99px; font-size: 13px; z-index: 90; box-shadow: 0 8px 24px rgba(0,0,0,0.4); }
+.lvr-toast.err { background: #ef4444; color: #fff; }
+.lvr-levelup-banner { position: fixed; top: 56px; left: 50%; transform: translateX(-50%); background: linear-gradient(90deg, #f59e0b, #ec4899); color: #fff; font-weight: 800; padding: 10px 18px; border-radius: 99px; z-index: 90; box-shadow: 0 10px 30px rgba(0,0,0,0.45); }
+@media (min-width: 640px) { .lvr-modal-backdrop { align-items: center; } }
+`;
