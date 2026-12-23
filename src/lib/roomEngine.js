@@ -37,15 +37,16 @@ export const ROOM_THEMES = {
   },
 };
 
+// Paste your 6-second 1080x1920 Cloudflare R2 / Supabase Storage video URL into videoUrl anytime!
 export const GIFT_CATALOG = [
-  { id: 'rose', name: 'Rose', emoji: '🌹', cost: 50, fullscreen: false, glow: '#f43f5e' },
-  { id: 'heart', name: 'Fire Heart', emoji: '❤️‍🔥', cost: 200, fullscreen: false, glow: '#ef4444' },
-  { id: 'mic_star', name: 'Golden Mic', emoji: '🎤', cost: 500, fullscreen: false, glow: '#f59e0b' },
-  { id: 'crown', name: 'Royal Crown', emoji: '👑', cost: 1500, fullscreen: true, glow: '#eab308' },
-  { id: 'supercar', name: 'Neon Drift', emoji: '🏎️', cost: 5000, fullscreen: true, glow: '#06b6d4' },
-  { id: 'phoenix', name: 'Aura Phoenix', emoji: '🔥', cost: 10000, fullscreen: true, glow: '#f97316' },
-  { id: 'dragon', name: 'Void Dragon', emoji: '🐉', cost: 25000, fullscreen: true, glow: '#8b5cf6' },
-  { id: 'palace', name: 'Dream Palace', emoji: '🏰', cost: 50000, fullscreen: true, glow: '#ec4899' },
+  { id: 'rose', name: 'Rose', emoji: '🌹', cost: 500, fullscreen: false, videoUrl: '', defaultMsg: 'A rose for your vibe!' },
+  { id: 'heart', name: 'Fire Heart', emoji: '❤️‍🔥', cost: 2000, fullscreen: false, videoUrl: '', defaultMsg: 'Pure heat on stage!' },
+  { id: 'mic_star', name: 'Golden Mic', emoji: '🎤', cost: 5000, fullscreen: false, videoUrl: '', defaultMsg: 'Own the stage tonight!' },
+  { id: 'crown', name: 'Royal Crown', emoji: '👑', cost: 15000, fullscreen: true, videoUrl: '', defaultMsg: 'All hail the room royalty!' },
+  { id: 'supercar', name: 'Neon Bike', emoji: '🏍️', cost: 50000, fullscreen: true, videoUrl: '', defaultMsg: 'Zero-limit neon arrival!' },
+  { id: 'phoenix', name: 'Aura Phoenix', emoji: '🔥', cost: 100000, fullscreen: true, videoUrl: '', defaultMsg: 'Unmatched aura awakening!' },
+  { id: 'dragon', name: 'Void Dragon', emoji: '🐉', cost: 250000, fullscreen: true, videoUrl: '', defaultMsg: 'The whole room bows!' },
+  { id: 'palace', name: 'Dream Palace', emoji: '🏰', cost: 300000, fullscreen: true, videoUrl: '', defaultMsg: 'A palace built for legends!' },
 ];
 
 export const ROLE_META = {
@@ -67,7 +68,7 @@ export const ALL_PERMISSIONS = [
   { key: 'manage_chat', label: 'Delete & Pin Chat Messages' },
   { key: 'send_announcements', label: 'Send Staff Announcements' },
   { key: 'appoint_moderators', label: 'Promote / Demote Staff' },
-  { key: 'manage_games', label: 'Manage Room Games' },
+  { key: 'manage_games', label: 'Manage Room Games & PK' },
   { key: 'manage_events', label: 'Manage Room Events' },
   { key: 'view_analytics', label: 'View Room Analytics & Logs' },
   { key: 'emergency_controls', label: 'Emergency Lockdowns' },
@@ -177,7 +178,6 @@ export async function listActiveRooms() {
   return data || [];
 }
 
-// Runs ONCE when entering a room (never inside Realtime reloads!)
 export async function initRoomSession(roomId, userId) {
   const { data: room, error } = await supabase
     .from('rooms')
@@ -212,7 +212,7 @@ export async function initRoomSession(roomId, userId) {
   return levels || [];
 }
 
-// Pure READ-ONLY fetch — never writes to DB, so zero Realtime loops
+// Pure READ-ONLY fetch — zero Realtime loops
 export async function fetchRoomBundle(roomId, currentUserId, cachedLevels = null) {
   const [
     roomRes,
@@ -224,6 +224,10 @@ export async function fetchRoomBundle(roomId, currentUserId, cachedLevels = null
     auditRes,
     followRes,
     favRes,
+    packetsRes,
+    proposalsRes,
+    pkRes,
+    invRes,
   ] = await Promise.all([
     supabase.from('rooms').select('*').eq('id', roomId).single(),
     supabase.from('room_seats').select('*').eq('room_id', roomId).order('seat_number', { ascending: true }),
@@ -238,6 +242,12 @@ export async function fetchRoomBundle(roomId, currentUserId, cachedLevels = null
     currentUserId
       ? supabase.from('room_favourites').select('room_id').eq('room_id', roomId).eq('user_id', currentUserId).maybeSingle()
       : Promise.resolve({ data: null }),
+    supabase.from('room_red_packets').select('*').eq('room_id', roomId).eq('status', 'active').gt('expires_at', new Date().toISOString()).order('created_at', { ascending: false }).limit(5),
+    supabase.from('room_proposals').select('*').eq('room_id', roomId).eq('status', 'pending').order('created_at', { ascending: false }).limit(5),
+    supabase.from('room_pk_matches').select('*').eq('room_id', roomId).eq('status', 'active').order('created_at', { ascending: false }).limit(1).maybeSingle(),
+    currentUserId
+      ? supabase.from('user_inventory').select('*').eq('user_id', currentUserId).gt('quantity', 0)
+      : Promise.resolve({ data: [] }),
   ]);
 
   if (roomRes.error) throw roomRes.error;
@@ -250,6 +260,11 @@ export async function fetchRoomBundle(roomId, currentUserId, cachedLevels = null
   (seatsRes.data || []).forEach((s) => s.user_id && userIds.add(s.user_id));
   (requestsRes.data || []).forEach((r) => userIds.add(r.user_id));
   (messagesRes.data || []).forEach((m) => m.user_id && userIds.add(m.user_id));
+  (packetsRes.data || []).forEach((p) => userIds.add(p.sender_id));
+  (proposalsRes.data || []).forEach((p) => {
+    userIds.add(p.proposer_id);
+    userIds.add(p.target_id);
+  });
   (auditRes.data || []).forEach((a) => {
     if (a.actor_id) userIds.add(a.actor_id);
     if (a.target_user_id) userIds.add(a.target_user_id);
@@ -274,6 +289,10 @@ export async function fetchRoomBundle(roomId, currentUserId, cachedLevels = null
     messages: (messagesRes.data || []).reverse(),
     levels: levelsRes.data || [],
     auditLogs: auditRes.data || [],
+    redPackets: packetsRes.data || [],
+    proposals: proposalsRes.data || [],
+    activePk: pkRes.data || null,
+    myInventory: invRes.data || [],
     profilesMap,
     isFollowing: Boolean(followRes.data),
     isFavourite: Boolean(favRes.data),
@@ -292,7 +311,7 @@ export async function seatAction(roomId, seatNumber, action, targetUserId = null
   return data;
 }
 
-export async function sendRoomGift(roomId, receiverId, gift) {
+export async function sendRoomGift(roomId, receiverId, gift, qty = 1, receiverMessage = '') {
   const { data, error } = await supabase.rpc('luna_send_gift', {
     p_room_id: roomId,
     p_receiver_id: receiverId || null,
@@ -301,6 +320,9 @@ export async function sendRoomGift(roomId, receiverId, gift) {
     p_gift_emoji: gift.emoji,
     p_cost: gift.cost,
     p_is_fullscreen: Boolean(gift.fullscreen),
+    p_qty: qty,
+    p_video_url: gift.videoUrl || null,
+    p_receiver_message: receiverMessage || gift.defaultMsg || null,
   });
   if (error) throw error;
   return data;
@@ -455,6 +477,9 @@ export function subscribeToRoom(roomId, onChange) {
     .on('postgres_changes', { event: '*', schema: 'public', table: 'mic_requests', filter: `room_id=eq.${roomId}` }, debounced)
     .on('postgres_changes', { event: '*', schema: 'public', table: 'room_messages', filter: `room_id=eq.${roomId}` }, debounced)
     .on('postgres_changes', { event: '*', schema: 'public', table: 'room_members', filter: `room_id=eq.${roomId}` }, debounced)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'room_red_packets', filter: `room_id=eq.${roomId}` }, debounced)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'room_proposals', filter: `room_id=eq.${roomId}` }, debounced)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'room_pk_matches', filter: `room_id=eq.${roomId}` }, debounced)
     .subscribe();
 
   return () => {
