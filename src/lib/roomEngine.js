@@ -1,156 +1,436 @@
-import { supabase } from './supabase.js';
+import { supabase } from './supabase';
 
-export const CUSTOM_PERMISSION_KEYS = [
-  { key: 'edit_room', label: 'Edit room info & rules' },
-  { key: 'manage_mic', label: 'Approve / manage mics' },
-  { key: 'lock_seats', label: 'Lock / unlock seats' },
-  { key: 'mute_members', label: 'Mute members' },
-  { key: 'remove_members', label: 'Remove members' },
-  { key: 'ban_members', label: 'Ban / unban members' },
-  { key: 'manage_chat', label: 'Delete / pin chat & slow mode' },
-  { key: 'send_announcement', label: 'Post announcements' },
-  { key: 'manage_polls', label: 'Create & close polls' },
-  { key: 'manage_queues', label: 'Manage activity queues' },
-  { key: 'manage_memories', label: 'Save to Memory Board' },
-  { key: 'manage_games', label: 'Start / stop games' },
-  { key: 'manage_events', label: 'Create & host events' },
-  { key: 'view_analytics', label: 'View room analytics & audit log' },
-  { key: 'emergency_controls', label: 'Emergency room lockdowns' },
+export const ROOM_TYPES = [
+  { id: 'public', label: 'Public Room' },
+  { id: 'private', label: 'Private Room' },
+  { id: 'password', label: 'Password-Protected' },
+  { id: 'invite_only', label: 'Invitation-Only' },
+  { id: 'friends_only', label: 'Friends-Only' },
+  { id: 'event', label: 'Event Room' },
+  { id: 'game', label: 'Game Room' },
+  { id: 'music', label: 'Music & Singing' },
+  { id: 'competition', label: 'Competition Room' },
+  { id: 'temporary', label: 'Temporary Room' },
+  { id: 'official', label: 'Official / Featured' },
 ];
 
-export async function awardRoomExp(roomId, source, baseExp, idempotencyKey = null) {
-  const { data, error } = await supabase.rpc('award_room_exp', {
-    p_room_id: roomId,
-    p_source: source,
-    p_base_exp: baseExp,
-    p_idempotency_key: idempotencyKey,
-  });
-  if (error) return { error };
-  return { data };
+export const ROOM_THEMES = {
+  midnight: {
+    name: 'Midnight Nebula',
+    bg: 'radial-gradient(circle at 20% 0%, #2b1d52 0%, #101325 55%, #090b14 100%)',
+    accent: '#8b5cf6',
+  },
+  royal: {
+    name: 'Royal Gold',
+    bg: 'radial-gradient(circle at 80% 0%, #432b12 0%, #18141c 55%, #0c0a0f 100%)',
+    accent: '#f59e0b',
+  },
+  ocean: {
+    name: 'Deep Aurora',
+    bg: 'radial-gradient(circle at 50% 0%, #0e3a4c 0%, #0d1829 58%, #070c16 100%)',
+    accent: '#06b6d4',
+  },
+  crimson: {
+    name: 'Crimson Stage',
+    bg: 'radial-gradient(circle at 30% 0%, #4a1428 0%, #190e1c 55%, #0b0710 100%)',
+    accent: '#f43f5e',
+  },
+};
+
+export const ROLE_META = {
+  owner: { label: 'Owner', color: '#f59e0b', rank: 5 },
+  co_owner: { label: 'Co-Owner', color: '#ec4899', rank: 4 },
+  admin: { label: 'Admin', color: '#8b5cf6', rank: 3 },
+  moderator: { label: 'Mod', color: '#06b6d4', rank: 2 },
+  member: { label: 'Member', color: '#94a3b8', rank: 1 },
+  guest: { label: 'Guest', color: '#64748b', rank: 0 },
+};
+
+export const ALL_PERMISSIONS = [
+  { key: 'edit_room', label: 'Edit Room Info & Settings' },
+  { key: 'approve_mic', label: 'Approve / Reject Mic Requests' },
+  { key: 'lock_seats', label: 'Lock / Unlock Mic Seats' },
+  { key: 'mute_members', label: 'Mute / Unmute Members' },
+  { key: 'remove_members', label: 'Kick From Mic Seats' },
+  { key: 'ban_members', label: 'Ban / Unban Members' },
+  { key: 'manage_chat', label: 'Delete & Pin Chat Messages' },
+  { key: 'send_announcements', label: 'Send Staff Announcements' },
+  { key: 'appoint_moderators', label: 'Promote / Demote Staff' },
+  { key: 'manage_games', label: 'Manage Room Games' },
+  { key: 'manage_events', label: 'Manage Room Events' },
+  { key: 'view_analytics', label: 'View Room Analytics & Logs' },
+  { key: 'emergency_controls', label: 'Emergency Lockdowns' },
+];
+
+const DEFAULT_ROLE_PERMS = {
+  co_owner: [
+    'edit_room', 'manage_members', 'approve_mic', 'lock_seats',
+    'mute_members', 'remove_members', 'ban_members', 'manage_chat',
+    'send_announcements', 'manage_games', 'manage_events',
+    'appoint_moderators', 'view_analytics', 'emergency_controls',
+  ],
+  admin: [
+    'manage_members', 'approve_mic', 'lock_seats', 'mute_members',
+    'remove_members', 'manage_chat', 'send_announcements', 'manage_games',
+  ],
+  moderator: ['approve_mic', 'mute_members', 'remove_members', 'manage_chat'],
+  member: [],
+  guest: [],
+};
+
+// UI helper (all real enforcement happens in Supabase RPCs)
+export function hasClientPermission(member, room, perm) {
+  if (!room || !member) return false;
+  if (room.owner_id === member.user_id || member.role === 'owner') return true;
+
+  // Owner Absence Mode delegation
+  if (
+    room.owner_absence_enabled &&
+    room.deputy_owner_id === member.user_id &&
+    (!room.absence_expires_at || new Date(room.absence_expires_at) > new Date()) &&
+    !['delete_room', 'transfer_ownership'].includes(perm) &&
+    room.absence_permissions?.[perm] === true
+  ) {
+    return true;
+  }
+
+  if (member.is_banned) return false;
+
+  const expired = member.role_expires_at && new Date(member.role_expires_at) <= new Date();
+  const effectiveRole = expired ? 'member' : member.role;
+
+  if (
+    member.custom_permissions &&
+    Object.prototype.hasOwnProperty.call(member.custom_permissions, perm) &&
+    !['delete_room', 'transfer_ownership'].includes(perm)
+  ) {
+    return Boolean(member.custom_permissions[perm]);
+  }
+
+  return (DEFAULT_ROLE_PERMS[effectiveRole] || []).includes(perm);
 }
 
-export async function fetchRoomHubData(roomId) {
+export function resolveProfileName(profile, userId) {
+  if (!profile) return `User-${String(userId || '').slice(0, 5)}`;
+  return (
+    profile.display_name ||
+    profile.username ||
+    profile.full_name ||
+    profile.name ||
+    `User-${String(userId || '').slice(0, 5)}`
+  );
+}
+
+export function resolveAvatar(profile) {
+  return profile?.avatar_url || profile?.photo_url || profile?.avatar || '';
+}
+
+export async function createVoiceRoom(userId, payload) {
+  const { data: room, error } = await supabase
+    .from('rooms')
+    .insert({
+      name: payload.name?.trim() || 'Luna Voice Room',
+      description: payload.description || '',
+      category: payload.category || 'Social',
+      language: payload.language || 'English',
+      room_type: payload.room_type || 'public',
+      visibility: ['private', 'password', 'invite_only', 'friends_only'].includes(payload.room_type)
+        ? 'private'
+        : 'public',
+      password_hash: payload.password || null,
+      seat_count: Number(payload.seat_count) || 8,
+      background_theme: payload.background_theme || 'midnight',
+      welcome_message: payload.welcome_message || 'Welcome to the room!',
+      owner_id: userId,
+    })
+    .select('*')
+    .single();
+
+  if (error) throw error;
+
+  await supabase.from('room_members').upsert(
+    { room_id: room.id, user_id: userId, role: 'owner' },
+    { onConflict: 'room_id,user_id' }
+  );
+
+  await supabase.rpc('luna_init_room_seats', { p_room_id: room.id, p_count: room.seat_count });
+  return room;
+}
+
+export async function listActiveRooms() {
+  const { data, error } = await supabase
+    .from('rooms')
+    .select('*')
+    .eq('is_closed', false)
+    .order('created_at', { ascending: false })
+    .limit(30);
+  if (error) throw error;
+  return data || [];
+}
+
+export async function ensureRoomMembership(roomId, userId, roomOwnerId) {
+  const { data: existing } = await supabase
+    .from('room_members')
+    .select('*')
+    .eq('room_id', roomId)
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  if (existing) {
+    await supabase
+      .from('room_members')
+      .update({ last_active_at: new Date().toISOString() })
+      .eq('id', existing.id);
+    return existing;
+  }
+
+  const initialRole = roomOwnerId === userId ? 'owner' : 'member';
+  const { data, error } = await supabase
+    .from('room_members')
+    .insert({ room_id: roomId, user_id: userId, role: initialRole })
+    .select('*')
+    .single();
+
+  if (error) throw error;
+  return data;
+}
+
+export async function fetchRoomBundle(roomId, currentUserId) {
+  const { data: room, error: roomErr } = await supabase
+    .from('rooms')
+    .select('*')
+    .eq('id', roomId)
+    .single();
+
+  if (roomErr) throw roomErr;
+
+  // Ensure seats 1..seat_count exist
+  await supabase.rpc('luna_init_room_seats', {
+    p_room_id: roomId,
+    p_count: room.seat_count || 8,
+  });
+
+  if (currentUserId) {
+    await ensureRoomMembership(roomId, currentUserId, room.owner_id);
+  }
+
   const [
-    roomRes,
+    seatsRes,
+    membersRes,
+    requestsRes,
+    messagesRes,
     levelsRes,
-    claimsRes,
-    missionsRes,
-    achRes,
-    achClaimsRes,
-    staffRes,
-    pollsRes,
-    queuesRes,
-    memoriesRes,
     auditRes,
-    backupsRes,
-    analyticsRes,
+    followRes,
+    favRes,
   ] = await Promise.all([
-    supabase.from('rooms').select('*').eq('id', roomId).single(),
-    supabase.from('room_level_config').select('*').order('level', { ascending: true }).limit(100),
-    supabase.from('room_reward_claims').select('level').eq('room_id', roomId),
-    supabase.from('room_missions').select('*').eq('is_active', true),
-    supabase.from('room_achievements').select('*'),
-    supabase.from('room_achievement_claims').select('achievement_id, unlocked_at').eq('room_id', roomId),
-    supabase.from('room_staff').select('*').eq('room_id', roomId),
-    supabase.from('room_polls').select('*, room_poll_options(*), room_poll_votes(*)').eq('room_id', roomId).order('created_at', { ascending: false }).limit(10),
-    supabase.from('room_activity_queues').select('*, room_activity_queue_entries(*)').eq('room_id', roomId).order('created_at', { ascending: false }).limit(5),
-    supabase.from('room_memory_board').select('*').eq('room_id', roomId).order('created_at', { ascending: false }).limit(20),
-    supabase.from('room_audit_logs').select('*').eq('room_id', roomId).order('created_at', { ascending: false }).limit(30),
-    supabase.from('room_backup_records').select('id, label, created_at').eq('room_id', roomId).order('created_at', { ascending: false }).limit(10),
-    supabase.from('room_analytics_daily').select('*').eq('room_id', roomId).order('day', { ascending: false }).limit(14),
+    supabase.from('room_seats').select('*').eq('room_id', roomId).order('seat_number', { ascending: true }),
+    supabase.from('room_members').select('*').eq('room_id', roomId).order('joined_at', { ascending: true }),
+    supabase.from('mic_requests').select('*').eq('room_id', roomId).eq('status', 'pending').order('is_priority', { ascending: false }).order('created_at', { ascending: true }),
+    supabase.from('room_messages').select('*').eq('room_id', roomId).eq('is_deleted', false).order('created_at', { ascending: false }).limit(80),
+    supabase.from('room_levels').select('*').order('level', { ascending: true }),
+    supabase.from('room_audit_logs').select('*').eq('room_id', roomId).order('created_at', { ascending: false }).limit(40),
+    currentUserId
+      ? supabase.from('room_followers').select('room_id').eq('room_id', roomId).eq('user_id', currentUserId).maybeSingle()
+      : Promise.resolve({ data: null }),
+    currentUserId
+      ? supabase.from('room_favourites').select('room_id').eq('room_id', roomId).eq('user_id', currentUserId).maybeSingle()
+      : Promise.resolve({ data: null }),
   ]);
 
-  const userIds = [
-    ...(staffRes.data || []).map((s) => s.user_id),
-    ...(queuesRes.data || []).flatMap((q) => (q.room_activity_queue_entries || []).map((e) => e.user_id)),
-  ].filter(Boolean);
+  // Collect all referenced user IDs to safely hydrate profile info
+  const userIds = new Set();
+  if (room.owner_id) userIds.add(room.owner_id);
+  (membersRes.data || []).forEach((m) => userIds.add(m.user_id));
+  (seatsRes.data || []).forEach((s) => s.user_id && userIds.add(s.user_id));
+  (requestsRes.data || []).forEach((r) => userIds.add(r.user_id));
+  (messagesRes.data || []).forEach((m) => m.user_id && userIds.add(m.user_id));
+  (auditRes.data || []).forEach((a) => {
+    if (a.actor_id) userIds.add(a.actor_id);
+    if (a.target_user_id) userIds.add(a.target_user_id);
+  });
 
-  let profilesMap = {};
-  if (userIds.length) {
-    const { data: profs } = await supabase
+  const profilesMap = {};
+  if (userIds.size > 0) {
+    const { data: profiles } = await supabase
       .from('profiles')
-      .select('id, display_name, username, avatar_url, level')
-      .in('id', [...new Set(userIds)]);
-    (profs || []).forEach((p) => {
+      .select('*')
+      .in('id', Array.from(userIds));
+    (profiles || []).forEach((p) => {
       profilesMap[p.id] = p;
     });
   }
 
   return {
-    room: roomRes.data,
+    room,
+    seats: seatsRes.data || [],
+    members: membersRes.data || [],
+    micRequests: requestsRes.data || [],
+    messages: (messagesRes.data || []).reverse(),
     levels: levelsRes.data || [],
-    claimedLevels: new Set((claimsRes.data || []).map((c) => c.level)),
-    missions: missionsRes.data || [],
-    achievements: achRes.data || [],
-    unlockedAchievements: new Set((achClaimsRes.data || []).map((a) => a.achievement_id)),
-    staff: staffRes.data || [],
-    polls: pollsRes.data || [],
-    queues: queuesRes.data || [],
-    memories: memoriesRes.data || [],
     auditLogs: auditRes.data || [],
-    backups: backupsRes.data || [],
-    analytics: analyticsRes.data || [],
     profilesMap,
+    isFollowing: Boolean(followRes.data),
+    isFavourite: Boolean(favRes.data),
   };
 }
 
-export async function createPoll(roomId, userId, question, options) {
-  const cleanOptions = options.map((o) => o.trim()).filter(Boolean);
-  if (!question.trim() || cleanOptions.length < 2) {
-    return { error: { message: 'Enter a question and at least 2 options' } };
-  }
-  const { data: poll, error } = await supabase
-    .from('room_polls')
-    .insert({ room_id: roomId, created_by: userId, question: question.trim() })
-    .select('*')
-    .single();
-  if (error) return { error };
-
-  const { error: optErr } = await supabase.from('room_poll_options').insert(
-    cleanOptions.map((label, idx) => ({ poll_id: poll.id, label, sort_order: idx }))
-  );
-  if (optErr) return { error: optErr };
-
-  await awardRoomExp(roomId, 'mission', 40, `poll_${poll.id}`);
-  return { data: poll };
-}
-
-export async function castPollVote(pollId, optionId, userId) {
-  return supabase.from('room_poll_votes').upsert(
-    { poll_id: pollId, option_id: optionId, user_id: userId },
-    { onConflict: 'poll_id,user_id' }
-  );
-}
-
-export async function createActivityQueue(roomId, userId, queueType, title) {
-  return supabase
-    .from('room_activity_queues')
-    .insert({ room_id: roomId, created_by: userId, queue_type: queueType, title: title.trim() || 'Stage Queue' })
-    .select('*')
-    .single();
-}
-
-export async function joinActivityQueue(queueId, userId, note = '') {
-  return supabase.from('room_activity_queue_entries').upsert(
-    { queue_id: queueId, user_id: userId, note: note.trim(), status: 'waiting' },
-    { onConflict: 'queue_id,user_id' }
-  );
-}
-
-export async function leaveActivityQueue(queueId, userId) {
-  return supabase
-    .from('room_activity_queue_entries')
-    .delete()
-    .eq('queue_id', queueId)
-    .eq('user_id', userId);
-}
-
-export async function saveRoomMemory(roomId, userId, category, title, body) {
-  return supabase.from('room_memory_board').insert({
-    room_id: roomId,
-    saved_by: userId,
-    category,
-    title: title.trim(),
-    body: body.trim(),
+export async function seatAction(roomId, seatNumber, action, targetUserId = null, reason = null) {
+  const { data, error } = await supabase.rpc('luna_seat_action', {
+    p_room_id: roomId,
+    p_seat_number: seatNumber,
+    p_action: action,
+    p_target_user_id: targetUserId,
+    p_reason: reason,
   });
+  if (error) throw error;
+  return data;
+}
+
+export async function requestMic(roomId, userId, preferredSeat = null, isVip = false) {
+  const { data: existing } = await supabase
+    .from('mic_requests')
+    .select('id')
+    .eq('room_id', roomId)
+    .eq('user_id', userId)
+    .eq('status', 'pending')
+    .maybeSingle();
+
+  if (existing) return existing;
+
+  const { data, error } = await supabase
+    .from('mic_requests')
+    .insert({
+      room_id: roomId,
+      user_id: userId,
+      preferred_seat: preferredSeat,
+      is_priority: isVip,
+      status: 'pending',
+    })
+    .select('*')
+    .single();
+  if (error) throw error;
+  return data;
+}
+
+export async function handleMicRequest(requestId, decision, seatNumber = null) {
+  const { data, error } = await supabase.rpc('luna_handle_mic_request', {
+    p_request_id: requestId,
+    p_decision: decision,
+    p_seat_number: seatNumber,
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function sendRoomMessage(roomId, userId, content, options = {}) {
+  const { data, error } = await supabase
+    .from('room_messages')
+    .insert({
+      room_id: roomId,
+      user_id: userId,
+      message_type: options.messageType || 'chat',
+      content: content.trim(),
+      reply_to: options.replyTo || null,
+      metadata: options.metadata || {},
+    })
+    .select('*')
+    .single();
+  if (error) throw error;
+  return data;
+}
+
+export async function deleteRoomMessage(messageId) {
+  const { error } = await supabase
+    .from('room_messages')
+    .update({ is_deleted: true })
+    .eq('id', messageId);
+  if (error) throw error;
+}
+
+export async function togglePinMessage(roomId, messageId, currentlyPinned) {
+  if (!currentlyPinned) {
+    await supabase.from('room_messages').update({ is_pinned: false }).eq('room_id', roomId);
+  }
+  const { error } = await supabase
+    .from('room_messages')
+    .update({ is_pinned: !currentlyPinned })
+    .eq('id', messageId);
+  if (error) throw error;
+}
+
+export async function manageMember(roomId, targetUserId, action, payload = {}) {
+  const { data, error } = await supabase.rpc('luna_manage_member', {
+    p_room_id: roomId,
+    p_target_user_id: targetUserId,
+    p_action: action,
+    p_value: payload.value ?? null,
+    p_permissions: payload.permissions ?? null,
+    p_duration_minutes: payload.durationMinutes ?? null,
+    p_reason: payload.reason ?? null,
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function updateRoomSettings(roomId, updates) {
+  const { data, error } = await supabase
+    .from('rooms')
+    .update({ ...updates, updated_at: new Date().toISOString() })
+    .eq('id', roomId)
+    .select('*')
+    .single();
+  if (error) throw error;
+
+  if (updates.seat_count) {
+    await supabase.rpc('luna_init_room_seats', {
+      p_room_id: roomId,
+      p_count: Number(updates.seat_count),
+    });
+  }
+  return data;
+}
+
+export async function toggleFollowRoom(roomId, userId, currentlyFollowing) {
+  if (currentlyFollowing) {
+    await supabase.from('room_followers').delete().eq('room_id', roomId).eq('user_id', userId);
+    return false;
+  }
+  await supabase.from('room_followers').upsert({ room_id: roomId, user_id: userId });
+  return true;
+}
+
+export async function toggleFavouriteRoom(roomId, userId, currentlyFav) {
+  if (currentlyFav) {
+    await supabase.from('room_favourites').delete().eq('room_id', roomId).eq('user_id', userId);
+    return false;
+  }
+  await supabase.from('room_favourites').upsert({ room_id: roomId, user_id: userId });
+  return true;
+}
+
+export async function awardRoomXp(roomId, source, amount, activityRef = null) {
+  const { data, error } = await supabase.rpc('luna_award_room_xp', {
+    p_room_id: roomId,
+    p_source: source,
+    p_amount: amount,
+    p_activity_ref: activityRef,
+  });
+  if (error) return { ok: false };
+  return data;
+}
+
+export function subscribeToRoom(roomId, onChange) {
+  const channel = supabase
+    .channel(`luna-room-${roomId}`)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'rooms', filter: `id=eq.${roomId}` }, onChange)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'room_seats', filter: `room_id=eq.${roomId}` }, onChange)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'mic_requests', filter: `room_id=eq.${roomId}` }, onChange)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'room_messages', filter: `room_id=eq.${roomId}` }, onChange)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'room_members', filter: `room_id=eq.${roomId}` }, onChange)
+    .subscribe();
+
+  return () => {
+    supabase.removeChannel(channel);
+  };
 }
