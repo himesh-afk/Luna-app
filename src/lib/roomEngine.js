@@ -37,6 +37,17 @@ export const ROOM_THEMES = {
   },
 };
 
+export const GIFT_CATALOG = [
+  { id: 'rose', name: 'Rose', emoji: '🌹', cost: 50, fullscreen: false, glow: '#f43f5e' },
+  { id: 'heart', name: 'Fire Heart', emoji: '❤️‍🔥', cost: 200, fullscreen: false, glow: '#ef4444' },
+  { id: 'mic_star', name: 'Golden Mic', emoji: '🎤', cost: 500, fullscreen: false, glow: '#f59e0b' },
+  { id: 'crown', name: 'Royal Crown', emoji: '👑', cost: 1500, fullscreen: true, glow: '#eab308' },
+  { id: 'supercar', name: 'Neon Drift', emoji: '🏎️', cost: 5000, fullscreen: true, glow: '#06b6d4' },
+  { id: 'phoenix', name: 'Aura Phoenix', emoji: '🔥', cost: 10000, fullscreen: true, glow: '#f97316' },
+  { id: 'dragon', name: 'Void Dragon', emoji: '🐉', cost: 25000, fullscreen: true, glow: '#8b5cf6' },
+  { id: 'palace', name: 'Dream Palace', emoji: '🏰', cost: 50000, fullscreen: true, glow: '#ec4899' },
+];
+
 export const ROLE_META = {
   owner: { label: 'Owner', color: '#f59e0b', rank: 5 },
   co_owner: { label: 'Co-Owner', color: '#ec4899', rank: 4 },
@@ -78,12 +89,10 @@ const DEFAULT_ROLE_PERMS = {
   guest: [],
 };
 
-// UI helper (all real enforcement happens in Supabase RPCs)
 export function hasClientPermission(member, room, perm) {
   if (!room || !member) return false;
   if (room.owner_id === member.user_id || member.role === 'owner') return true;
 
-  // Owner Absence Mode delegation
   if (
     room.owner_absence_enabled &&
     room.deputy_owner_id === member.user_id &&
@@ -168,53 +177,45 @@ export async function listActiveRooms() {
   return data || [];
 }
 
-export async function ensureRoomMembership(roomId, userId, roomOwnerId) {
-  const { data: existing } = await supabase
-    .from('room_members')
-    .select('*')
-    .eq('room_id', roomId)
-    .eq('user_id', userId)
-    .maybeSingle();
-
-  if (existing) {
-    await supabase
-      .from('room_members')
-      .update({ last_active_at: new Date().toISOString() })
-      .eq('id', existing.id);
-    return existing;
-  }
-
-  const initialRole = roomOwnerId === userId ? 'owner' : 'member';
-  const { data, error } = await supabase
-    .from('room_members')
-    .insert({ room_id: roomId, user_id: userId, role: initialRole })
-    .select('*')
-    .single();
-
-  if (error) throw error;
-  return data;
-}
-
-export async function fetchRoomBundle(roomId, currentUserId) {
-  const { data: room, error: roomErr } = await supabase
+// Runs ONCE when entering a room (never inside Realtime reloads!)
+export async function initRoomSession(roomId, userId) {
+  const { data: room, error } = await supabase
     .from('rooms')
-    .select('*')
+    .select('id, owner_id, seat_count')
     .eq('id', roomId)
     .single();
+  if (error) throw error;
 
-  if (roomErr) throw roomErr;
-
-  // Ensure seats 1..seat_count exist
   await supabase.rpc('luna_init_room_seats', {
     p_room_id: roomId,
     p_count: room.seat_count || 8,
   });
 
-  if (currentUserId) {
-    await ensureRoomMembership(roomId, currentUserId, room.owner_id);
+  if (userId) {
+    const initialRole = room.owner_id === userId ? 'owner' : 'member';
+    const { error: memErr } = await supabase
+      .from('room_members')
+      .upsert(
+        { room_id: roomId, user_id: userId, role: initialRole, last_active_at: new Date().toISOString() },
+        { onConflict: 'room_id,user_id', ignoreDuplicates: true }
+      );
+    if (memErr && memErr.code !== '23505') {
+      console.warn('Membership init warning:', memErr.message);
+    }
   }
 
+  const { data: levels } = await supabase
+    .from('room_levels')
+    .select('*')
+    .order('level', { ascending: true });
+
+  return levels || [];
+}
+
+// Pure READ-ONLY fetch — never writes to DB, so zero Realtime loops
+export async function fetchRoomBundle(roomId, currentUserId, cachedLevels = null) {
   const [
+    roomRes,
     seatsRes,
     membersRes,
     requestsRes,
@@ -224,12 +225,13 @@ export async function fetchRoomBundle(roomId, currentUserId) {
     followRes,
     favRes,
   ] = await Promise.all([
+    supabase.from('rooms').select('*').eq('id', roomId).single(),
     supabase.from('room_seats').select('*').eq('room_id', roomId).order('seat_number', { ascending: true }),
     supabase.from('room_members').select('*').eq('room_id', roomId).order('joined_at', { ascending: true }),
     supabase.from('mic_requests').select('*').eq('room_id', roomId).eq('status', 'pending').order('is_priority', { ascending: false }).order('created_at', { ascending: true }),
-    supabase.from('room_messages').select('*').eq('room_id', roomId).eq('is_deleted', false).order('created_at', { ascending: false }).limit(80),
-    supabase.from('room_levels').select('*').order('level', { ascending: true }),
-    supabase.from('room_audit_logs').select('*').eq('room_id', roomId).order('created_at', { ascending: false }).limit(40),
+    supabase.from('room_messages').select('*').eq('room_id', roomId).eq('is_deleted', false).order('created_at', { ascending: false }).limit(60),
+    cachedLevels ? Promise.resolve({ data: cachedLevels }) : supabase.from('room_levels').select('*').order('level', { ascending: true }),
+    supabase.from('room_audit_logs').select('*').eq('room_id', roomId).order('created_at', { ascending: false }).limit(30),
     currentUserId
       ? supabase.from('room_followers').select('room_id').eq('room_id', roomId).eq('user_id', currentUserId).maybeSingle()
       : Promise.resolve({ data: null }),
@@ -238,8 +240,11 @@ export async function fetchRoomBundle(roomId, currentUserId) {
       : Promise.resolve({ data: null }),
   ]);
 
-  // Collect all referenced user IDs to safely hydrate profile info
+  if (roomRes.error) throw roomRes.error;
+  const room = roomRes.data;
+
   const userIds = new Set();
+  if (currentUserId) userIds.add(currentUserId);
   if (room.owner_id) userIds.add(room.owner_id);
   (membersRes.data || []).forEach((m) => userIds.add(m.user_id));
   (seatsRes.data || []).forEach((s) => s.user_id && userIds.add(s.user_id));
@@ -282,6 +287,20 @@ export async function seatAction(roomId, seatNumber, action, targetUserId = null
     p_action: action,
     p_target_user_id: targetUserId,
     p_reason: reason,
+  });
+  if (error) throw error;
+  return data;
+}
+
+export async function sendRoomGift(roomId, receiverId, gift) {
+  const { data, error } = await supabase.rpc('luna_send_gift', {
+    p_room_id: roomId,
+    p_receiver_id: receiverId || null,
+    p_gift_id: gift.id,
+    p_gift_name: gift.name,
+    p_gift_emoji: gift.emoji,
+    p_cost: gift.cost,
+    p_is_fullscreen: Boolean(gift.fullscreen),
   });
   if (error) throw error;
   return data;
@@ -421,16 +440,25 @@ export async function awardRoomXp(roomId, source, amount, activityRef = null) {
 }
 
 export function subscribeToRoom(roomId, onChange) {
+  let timer = null;
+  const debounced = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      onChange();
+    }, 350);
+  };
+
   const channel = supabase
     .channel(`luna-room-${roomId}`)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'rooms', filter: `id=eq.${roomId}` }, onChange)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'room_seats', filter: `room_id=eq.${roomId}` }, onChange)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'mic_requests', filter: `room_id=eq.${roomId}` }, onChange)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'room_messages', filter: `room_id=eq.${roomId}` }, onChange)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'room_members', filter: `room_id=eq.${roomId}` }, onChange)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'rooms', filter: `id=eq.${roomId}` }, debounced)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'room_seats', filter: `room_id=eq.${roomId}` }, debounced)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'mic_requests', filter: `room_id=eq.${roomId}` }, debounced)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'room_messages', filter: `room_id=eq.${roomId}` }, debounced)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'room_members', filter: `room_id=eq.${roomId}` }, debounced)
     .subscribe();
 
   return () => {
+    if (timer) clearTimeout(timer);
     supabase.removeChannel(channel);
   };
 }
