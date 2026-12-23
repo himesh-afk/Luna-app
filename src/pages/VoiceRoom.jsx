@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { supabase } from '../lib/supabase';
+import { useLiveKitVoice } from '../lib/useLiveKitVoice';
 import {
   ROLE_META,
   ROOM_THEMES,
@@ -55,6 +56,7 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
   const [showHub, setShowHub] = useState(false);
   const [showRequests, setShowRequests] = useState(false);
   const [showMembers, setShowMembers] = useState(false);
+  const [speakerMuted, setSpeakerMutedState] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [replyTarget, setReplyTarget] = useState(null);
   const [lastSentAt, setLastSentAt] = useState(0);
@@ -62,12 +64,18 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
   const [levelUpBanner, setLevelUpBanner] = useState(null);
 
   const prevLevelRef = useRef(null);
+  const wasMicActiveRef = useRef(false);
   const chatEndRef = useRef(null);
 
   const showToast = useCallback((text, isError = false) => {
     setToast({ text, isError });
     setTimeout(() => setToast(null), 3200);
   }, []);
+
+  const handleVoiceToast = useCallback(
+    (msg) => showToast(msg, true),
+    [showToast]
+  );
 
   // Load signed-in user
   useEffect(() => {
@@ -144,6 +152,51 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
     return bundle.seats.find((s) => s.user_id === user.id) || null;
   }, [bundle, user]);
 
+  // LiveKit profile & connection (only connects once room loads and user isn't banned)
+  const voiceRoomKey = bundle?.room?.id && !myMember?.is_banned ? bundle.room.id : null;
+  const myVoiceProfile = useMemo(() => {
+    if (!user?.id || !bundle?.room?.id) return null;
+    const p = bundle.profilesMap?.[user.id];
+    return {
+      id: user.id,
+      display_name:
+        p?.display_name ||
+        p?.full_name ||
+        p?.username ||
+        user.email?.split('@')[0] ||
+        'LUNA Player',
+      username: p?.username || '',
+    };
+  }, [user?.id, user?.email, bundle?.room?.id, bundle?.profilesMap]);
+
+  const {
+    isConnected: voiceConnected,
+    activeSpeakerIds,
+    setMicEnabled,
+    setSpeakerMuted,
+  } = useLiveKitVoice(voiceRoomKey, myVoiceProfile, handleVoiceToast);
+
+  // Automatically sync hardware microphone with seat & host mute/kick state
+  const shouldMicBeLive = Boolean(mySeat && !mySeat.is_muted && !myMember?.is_banned);
+
+  useEffect(() => {
+    if (!voiceConnected) return;
+    if (shouldMicBeLive && !wasMicActiveRef.current) {
+      wasMicActiveRef.current = true;
+      setMicEnabled(true);
+    } else if (!shouldMicBeLive && wasMicActiveRef.current) {
+      wasMicActiveRef.current = false;
+      setMicEnabled(false);
+    }
+  }, [voiceConnected, shouldMicBeLive, setMicEnabled]);
+
+  const handleToggleSpeaker = () => {
+    const next = !speakerMuted;
+    setSpeakerMutedState(next);
+    setSpeakerMuted(next);
+    showToast(next ? 'Room audio muted' : 'Room audio on');
+  };
+
   const handleCreateRoom = async (e) => {
     e.preventDefault();
     if (!user) return showToast('Please sign in first', true);
@@ -162,6 +215,15 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
   const runSeatAction = async (seatNumber, action, targetUserId = null) => {
     try {
       await seatAction(activeRoomId, seatNumber, action, targetUserId);
+      // Trigger mic immediately inside the user's tap gesture for mobile browsers
+      if (action === 'take' || (action === 'unmute' && mySeat?.seat_number === seatNumber)) {
+        wasMicActiveRef.current = true;
+        setMicEnabled(true);
+      } else if (action === 'leave' || (action === 'mute' && mySeat?.seat_number === seatNumber)) {
+        wasMicActiveRef.current = false;
+        setMicEnabled(false);
+      }
+
       if (action === 'take') {
         awardRoomXp(activeRoomId, 'voice_seat', 15, `seat_${user?.id}_${Date.now().toString().slice(0, 8)}`);
       }
@@ -211,7 +273,6 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
       setChatInput('');
       setReplyTarget(null);
       setLastSentAt(Date.now());
-      // Server-validated chat XP (deduped per minute window)
       const minuteBucket = Math.floor(Date.now() / 60000);
       awardRoomXp(activeRoomId, 'valid_chat', 5, `chat_${user.id}_${minuteBucket}`);
     } catch (err) {
@@ -226,6 +287,10 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
   };
 
   const handleLeaveRoom = async () => {
+    if (wasMicActiveRef.current) {
+      wasMicActiveRef.current = false;
+      setMicEnabled(false);
+    }
     if (mySeat) {
       try {
         await seatAction(activeRoomId, mySeat.seat_number, 'leave');
@@ -353,6 +418,15 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
             <div className="lvr-room-title">
               <span>{room.name}</span>
               <span className="lvr-badge" style={{ background: theme.accent }}>Lv.{room.room_level}</span>
+              <span
+                className="lvr-voice-pill"
+                style={{
+                  background: voiceConnected ? 'rgba(16,185,129,0.2)' : 'rgba(245,158,11,0.2)',
+                  color: voiceConnected ? '#34d399' : '#fbbf24',
+                }}
+              >
+                {voiceConnected ? '● Live' : '○ Audio...'}
+              </span>
             </div>
             <div className="lvr-room-sub">
               <span>ID: {room.room_code}</span>
@@ -363,6 +437,13 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
         </div>
 
         <div className="lvr-top-actions">
+          <button
+            className={`lvr-icon-btn ${speakerMuted ? 'lvr-danger' : ''}`}
+            title={speakerMuted ? 'Unmute Room Audio' : 'Mute Room Audio'}
+            onClick={handleToggleSpeaker}
+          >
+            {speakerMuted ? '🔇' : '🔊'}
+          </button>
           <button
             className={`lvr-icon-btn ${isFollowing ? 'active' : ''}`}
             title="Follow Room"
@@ -420,12 +501,15 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
           const occupantAvatar = seat.user_id ? resolveAvatar(profilesMap[seat.user_id]) : '';
           const occupantMember = seat.user_id ? members.find((m) => m.user_id === seat.user_id) : null;
           const roleColor = ROLE_META[occupantMember?.role]?.color || '#64748b';
-          const isSpeaking = Boolean(seat.user_id && !seat.is_muted);
+          const isUnmutedOnSeat = Boolean(seat.user_id && !seat.is_muted);
+          const isTalkingNow = Boolean(
+            isUnmutedOnSeat && activeSpeakerIds.includes(String(seat.user_id))
+          );
 
           return (
             <button
               key={seat.seat_number}
-              className={`lvr-seat ${isSpeaking ? 'speaking' : ''} ${seat.is_locked ? 'locked' : ''}`}
+              className={`lvr-seat ${isUnmutedOnSeat ? 'speaking' : ''} ${isTalkingNow ? 'talking' : ''} ${seat.is_locked ? 'locked' : ''}`}
               onClick={() => setSelectedSeat(seat)}
             >
               <div className="lvr-seat-circle" style={{ borderColor: seat.user_id ? roleColor : 'rgba(255,255,255,0.16)' }}>
@@ -502,8 +586,8 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
           {QUICK_EMOJIS.map((em) => (
             <button key={em} onClick={() => handleSendChat(null, em)}>{em}</button>
           ))}
-          <span className="lvr-next-pill" title="Coming in Module 2">🎁 Gifts · Mod 2</span>
-          <span className="lvr-next-pill" title="Coming in Module 3">🎲 Games · Mod 3</span>
+          <span className="lvr-next-pill" title="Coming in Phase 2">🎁 Gifts · Phase 2</span>
+          <span className="lvr-next-pill" title="Coming in Phase 3">🎲 Games · Phase 3</span>
         </div>
 
         {replyTarget && (
@@ -730,6 +814,7 @@ const SCOPED_CSS = `
 .lvr-room-id-block { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .lvr-room-avatar { width: 42px; height: 42px; border-radius: 14px; border: 2px solid #8b5cf6; background: rgba(255,255,255,0.08); display: grid; place-items: center; font-weight: 700; flex-shrink: 0; }
 .lvr-room-title { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lvr-voice-pill { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 99px; flex-shrink: 0; }
 .lvr-room-sub { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #94a3b8; margin-top: 2px; }
 .lvr-mini-xp { width: 54px; height: 5px; background: rgba(255,255,255,0.12); border-radius: 99px; overflow: hidden; }
 .lvr-mini-xp > div { height: 100%; transition: width 0.3s ease; }
@@ -743,7 +828,9 @@ const SCOPED_CSS = `
 .lvr-stage { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; padding: 14px; max-width: 720px; width: 100%; margin: 0 auto; box-sizing: border-box; }
 .lvr-seat { background: transparent; border: none; color: inherit; display: flex; flex-direction: column; align-items: center; gap: 6px; cursor: pointer; padding: 4px; }
 .lvr-seat-circle { width: 64px; height: 64px; border-radius: 50%; border: 2px solid rgba(255,255,255,0.18); background: rgba(15,23,42,0.65); display: grid; place-items: center; font-weight: 700; font-size: 18px; position: relative; overflow: visible; transition: transform 0.15s ease, box-shadow 0.2s ease; }
-.lvr-seat.speaking .lvr-seat-circle { box-shadow: 0 0 0 4px rgba(139,92,246,0.32); }
+.lvr-seat.speaking .lvr-seat-circle { box-shadow: 0 0 0 3px rgba(139,92,246,0.28); }
+.lvr-seat.talking .lvr-seat-circle { box-shadow: 0 0 0 4px rgba(52,211,153,0.75), 0 0 18px rgba(52,211,153,0.6); animation: lvrPulse 1s ease-in-out infinite; }
+@keyframes lvrPulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.06); } }
 .lvr-seat:hover .lvr-seat-circle { transform: translateY(-2px); }
 .lvr-avatar-img { width: 100%; height: 100%; object-fit: cover; border-radius: 50%; }
 .lvr-mute-dot { position: absolute; bottom: -2px; right: -2px; background: #ef4444; border-radius: 50%; font-size: 11px; padding: 2px 4px; }
