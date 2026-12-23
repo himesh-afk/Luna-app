@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { supabase } from '../lib/supabase';
 import { useLiveKitVoice } from '../lib/useLiveKitVoice';
 import {
+  GIFT_CATALOG,
   ROLE_META,
   ROOM_THEMES,
   ROOM_TYPES,
@@ -11,11 +12,13 @@ import {
   fetchRoomBundle,
   handleMicRequest,
   hasClientPermission,
+  initRoomSession,
   listActiveRooms,
   requestMic,
   resolveAvatar,
   resolveProfileName,
   seatAction,
+  sendRoomGift,
   sendRoomMessage,
   subscribeToRoom,
   toggleFavouriteRoom,
@@ -38,7 +41,6 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
     return maybeUuid && maybeUuid.length >= 32 ? maybeUuid : null;
   });
 
-  // Lobby fallback if opened without a roomId
   const [lobbyRooms, setLobbyRooms] = useState([]);
   const [creatingRoom, setCreatingRoom] = useState(false);
   const [newRoomForm, setNewRoomForm] = useState({
@@ -48,7 +50,6 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
     background_theme: 'midnight',
   });
 
-  // Live room state
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [bundle, setBundle] = useState(null);
@@ -56,6 +57,10 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
   const [showHub, setShowHub] = useState(false);
   const [showRequests, setShowRequests] = useState(false);
   const [showMembers, setShowMembers] = useState(false);
+  const [showGifts, setShowGifts] = useState(false);
+  const [giftTargetId, setGiftTargetId] = useState('');
+  const [sendingGiftId, setSendingGiftId] = useState(null);
+  const [activeGiftFx, setActiveGiftFx] = useState(null);
   const [speakerMuted, setSpeakerMutedState] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [replyTarget, setReplyTarget] = useState(null);
@@ -63,28 +68,27 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
   const [toast, setToast] = useState(null);
   const [levelUpBanner, setLevelUpBanner] = useState(null);
 
+  const cachedLevelsRef = useRef(null);
   const prevLevelRef = useRef(null);
+  const lastGiftMsgIdRef = useRef(null);
+  const initialLoadedRef = useRef(false);
   const wasMicActiveRef = useRef(false);
-  const chatEndRef = useRef(null);
+  const chatScrollRef = useRef(null);
 
   const showToast = useCallback((text, isError = false) => {
     setToast({ text, isError });
     setTimeout(() => setToast(null), 3200);
   }, []);
 
-  const handleVoiceToast = useCallback(
-    (msg) => showToast(msg, true),
-    [showToast]
-  );
+  const handleVoiceToast = useCallback((msg) => showToast(msg, true), [showToast]);
 
-  // Load signed-in user
   useEffect(() => {
     supabase.auth.getUser().then(({ data }) => {
       setUser(data?.user || null);
     });
   }, []);
 
-  const loadRoom = useCallback(async () => {
+  const refreshRoom = useCallback(async () => {
     if (!activeRoomId) {
       setLoading(true);
       try {
@@ -99,15 +103,38 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
     }
 
     try {
-      const data = await fetchRoomBundle(activeRoomId, user?.id);
+      const data = await fetchRoomBundle(activeRoomId, user?.id, cachedLevelsRef.current);
+      if (data.levels?.length) cachedLevelsRef.current = data.levels;
+
       if (prevLevelRef.current && data.room.room_level > prevLevelRef.current) {
-        setLevelUpBanner({
-          prev: prevLevelRef.current,
-          next: data.room.room_level,
-        });
-        setTimeout(() => setLevelUpBanner(null), 5000);
+        setLevelUpBanner({ prev: prevLevelRef.current, next: data.room.room_level });
+        setTimeout(() => setLevelUpBanner(null), 4500);
       }
       prevLevelRef.current = data.room.room_level;
+
+      // Trigger live gift animation for newly received gift messages
+      const giftMsgs = data.messages.filter((m) => m.message_type === 'gift');
+      const newestGift = giftMsgs[giftMsgs.length - 1];
+      if (newestGift) {
+        if (initialLoadedRef.current && newestGift.id !== lastGiftMsgIdRef.current) {
+          const senderName = resolveProfileName(data.profilesMap[newestGift.user_id], newestGift.user_id);
+          setActiveGiftFx({
+            id: newestGift.id,
+            senderName,
+            receiverName: newestGift.metadata?.receiver_name || 'Everyone',
+            giftName: newestGift.metadata?.gift_name || 'Gift',
+            emoji: newestGift.metadata?.gift_emoji || '🎁',
+            cost: newestGift.metadata?.cost || 0,
+            fullscreen: Boolean(newestGift.metadata?.is_fullscreen),
+          });
+          setTimeout(() => {
+            setActiveGiftFx((curr) => (curr?.id === newestGift.id ? null : curr));
+          }, newestGift.metadata?.is_fullscreen ? 4200 : 2800);
+        }
+        lastGiftMsgIdRef.current = newestGift.id;
+      }
+      initialLoadedRef.current = true;
+
       setBundle(data);
       setError('');
     } catch (err) {
@@ -117,29 +144,54 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
     }
   }, [activeRoomId, user?.id]);
 
+  // Run session initialization ONCE per room join, then fetch
   useEffect(() => {
-    loadRoom();
-  }, [loadRoom]);
+    let alive = true;
+    initialLoadedRef.current = false;
+    lastGiftMsgIdRef.current = null;
+    prevLevelRef.current = null;
 
-  // Realtime sync
+    if (!activeRoomId) {
+      refreshRoom();
+      return () => { alive = false; };
+    }
+
+    setLoading(true);
+    (async () => {
+      try {
+        const levels = await initRoomSession(activeRoomId, user?.id);
+        if (!alive) return;
+        cachedLevelsRef.current = levels;
+        await refreshRoom();
+      } catch (err) {
+        if (!alive) return;
+        setError(err.message || 'Could not join room');
+        setLoading(false);
+      }
+    })();
+
+    return () => { alive = false; };
+  }, [activeRoomId, user?.id, refreshRoom]);
+
+  // Debounced Realtime sync
   useEffect(() => {
     if (!activeRoomId) return undefined;
-    const unsub = subscribeToRoom(activeRoomId, () => {
-      loadRoom();
+    return subscribeToRoom(activeRoomId, () => {
+      refreshRoom();
     });
-    return unsub;
-  }, [activeRoomId, loadRoom]);
+  }, [activeRoomId, refreshRoom]);
 
-  // Award daily visit XP once per day per user
+  // Award daily visit XP once per day
   useEffect(() => {
     if (!activeRoomId || !user?.id) return;
     const today = new Date().toISOString().slice(0, 10);
     awardRoomXp(activeRoomId, 'daily_visit', 25, `visit_${user.id}_${today}`);
   }, [activeRoomId, user?.id]);
 
-  // Auto-scroll chat
+  // Scroll only the inner chat container (never the outer window!)
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const el = chatScrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
   }, [bundle?.messages?.length]);
 
   const myMember = useMemo(() => {
@@ -152,7 +204,11 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
     return bundle.seats.find((s) => s.user_id === user.id) || null;
   }, [bundle, user]);
 
-  // LiveKit profile & connection (only connects once room loads and user isn't banned)
+  const myCoins = useMemo(() => {
+    if (!bundle || !user) return 0;
+    return Number(bundle.profilesMap?.[user.id]?.coins ?? 0);
+  }, [bundle, user]);
+
   const voiceRoomKey = bundle?.room?.id && !myMember?.is_banned ? bundle.room.id : null;
   const myVoiceProfile = useMemo(() => {
     if (!user?.id || !bundle?.room?.id) return null;
@@ -160,11 +216,7 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
     return {
       id: user.id,
       display_name:
-        p?.display_name ||
-        p?.full_name ||
-        p?.username ||
-        user.email?.split('@')[0] ||
-        'LUNA Player',
+        p?.display_name || p?.full_name || p?.username || user.email?.split('@')[0] || 'LUNA Player',
       username: p?.username || '',
     };
   }, [user?.id, user?.email, bundle?.room?.id, bundle?.profilesMap]);
@@ -176,7 +228,6 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
     setSpeakerMuted,
   } = useLiveKitVoice(voiceRoomKey, myVoiceProfile, handleVoiceToast);
 
-  // Automatically sync hardware microphone with seat & host mute/kick state
   const shouldMicBeLive = Boolean(mySeat && !mySeat.is_muted && !myMember?.is_banned);
 
   useEffect(() => {
@@ -215,7 +266,6 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
   const runSeatAction = async (seatNumber, action, targetUserId = null) => {
     try {
       await seatAction(activeRoomId, seatNumber, action, targetUserId);
-      // Trigger mic immediately inside the user's tap gesture for mobile browsers
       if (action === 'take' || (action === 'unmute' && mySeat?.seat_number === seatNumber)) {
         wasMicActiveRef.current = true;
         setMicEnabled(true);
@@ -223,14 +273,28 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
         wasMicActiveRef.current = false;
         setMicEnabled(false);
       }
-
       if (action === 'take') {
         awardRoomXp(activeRoomId, 'voice_seat', 15, `seat_${user?.id}_${Date.now().toString().slice(0, 8)}`);
       }
       setSelectedSeat(null);
-      await loadRoom();
+      await refreshRoom();
     } catch (err) {
       showToast(err.message || 'Seat action failed', true);
+    }
+  };
+
+  const handleSendGift = async (gift) => {
+    if (!user) return showToast('Please sign in first', true);
+    setSendingGiftId(gift.id);
+    try {
+      await sendRoomGift(activeRoomId, giftTargetId || null, gift);
+      setShowGifts(false);
+      showToast(`Sent ${gift.emoji} ${gift.name}!`);
+      await refreshRoom();
+    } catch (err) {
+      showToast(err.message || 'Could not send gift', true);
+    } finally {
+      setSendingGiftId(null);
     }
   };
 
@@ -275,6 +339,7 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
       setLastSentAt(Date.now());
       const minuteBucket = Math.floor(Date.now() / 60000);
       awardRoomXp(activeRoomId, 'valid_chat', 5, `chat_${user.id}_${minuteBucket}`);
+      await refreshRoom();
     } catch (err) {
       showToast(err.message || 'Could not send message', true);
     }
@@ -283,7 +348,7 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
   const handleShare = () => {
     const shareUrl = `${window.location.origin}/?room=${activeRoomId}`;
     navigator.clipboard?.writeText(shareUrl);
-    showToast(`Room link copied! ID: ${bundle?.room?.room_code}`);
+    showToast(`Copied! ID: ${bundle?.room?.room_code}`);
   };
 
   const handleLeaveRoom = async () => {
@@ -304,10 +369,9 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
     setBundle(null);
   };
 
-  // LOBBY VIEW (if no roomId passed)
   if (!activeRoomId) {
     return (
-      <div className="lvr-shell" style={{ background: ROOM_THEMES.midnight.bg, padding: 16 }}>
+      <div className="lvr-shell" style={{ background: ROOM_THEMES.midnight.bg, padding: 16, overflowY: 'auto' }}>
         <style>{SCOPED_CSS}</style>
         <div className="lvr-lobby">
           <h2 style={{ margin: '0 0 12px' }}>Luna Voice Party Rooms</h2>
@@ -346,7 +410,7 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
                 <div>
                   <strong>{r.name}</strong>
                   <div style={{ fontSize: 12, color: '#94a3b8' }}>
-                    ID: {r.room_code} · Lv.{r.room_level} · {r.room_type} · {r.seat_count} seats
+                    ID: {r.room_code} · Lv.{r.room_level} · {r.seat_count} seats
                   </div>
                 </div>
                 <button className="lvr-btn-sm">Join</button>
@@ -371,9 +435,12 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
     return (
       <div className="lvr-shell" style={{ background: ROOM_THEMES.midnight.bg, alignItems: 'center', justifyContent: 'center', padding: 20 }}>
         <style>{SCOPED_CSS}</style>
-        <div className="lvr-card" style={{ maxWidth: 420, textAlign: 'center' }}>
+        <div className="lvr-card" style={{ maxWidth: 360, textAlign: 'center' }}>
           <div style={{ color: '#fca5a5', marginBottom: 10 }}>{error || 'Room unavailable'}</div>
-          <button className="lvr-btn-primary" onClick={loadRoom}>Retry</button>
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'center' }}>
+            <button className="lvr-btn-primary" onClick={refreshRoom}>Retry</button>
+            <button className="lvr-btn-sm" onClick={handleLeaveRoom}>Back</button>
+          </div>
         </div>
       </div>
     );
@@ -386,6 +453,7 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
   const canMute = hasClientPermission(myMember, room, 'mute_members');
   const canKickSeat = hasClientPermission(myMember, room, 'remove_members');
   const canManageChat = hasClientPermission(myMember, room, 'manage_chat');
+  const seatedUsers = seats.filter((s) => s.user_id);
 
   const pinnedMsg = messages.find((m) => m.is_pinned);
   const currentLvl = levels.find((l) => l.level === room.room_level) || { xp_required: 0 };
@@ -399,16 +467,27 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
       <style>{SCOPED_CSS}</style>
 
       {/* TOAST & LEVEL-UP CELEBRATION */}
-      {toast && (
-        <div className={`lvr-toast ${toast.isError ? 'err' : ''}`}>{toast.text}</div>
-      )}
+      {toast && <div className={`lvr-toast ${toast.isError ? 'err' : ''}`}>{toast.text}</div>}
       {levelUpBanner && (
         <div className="lvr-levelup-banner">
           🎉 ROOM LEVEL UP! Lv.{levelUpBanner.prev} → Lv.{levelUpBanner.next}
         </div>
       )}
 
-      {/* TOP BAR */}
+      {/* LIVE GIFT ANIMATION OVERLAY */}
+      {activeGiftFx && (
+        <div className={`lvr-gift-fx ${activeGiftFx.fullscreen ? 'fullscreen' : 'banner'}`}>
+          <div className="lvr-gift-fx-emoji">{activeGiftFx.emoji}</div>
+          <div className="lvr-gift-fx-title">
+            {activeGiftFx.senderName} → {activeGiftFx.receiverName}
+          </div>
+          <div className="lvr-gift-fx-sub">
+            {activeGiftFx.giftName} · 🪙 {Number(activeGiftFx.cost).toLocaleString()}
+          </div>
+        </div>
+      )}
+
+      {/* TOP BAR (ALWAYS LOCKED VISIBLE) */}
       <header className="lvr-topbar">
         <div className="lvr-room-id-block">
           <div className="lvr-room-avatar" style={{ borderColor: theme.accent }}>
@@ -416,21 +495,21 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
           </div>
           <div style={{ minWidth: 0 }}>
             <div className="lvr-room-title">
-              <span>{room.name}</span>
+              <span className="lvr-truncate">{room.name}</span>
               <span className="lvr-badge" style={{ background: theme.accent }}>Lv.{room.room_level}</span>
               <span
                 className="lvr-voice-pill"
                 style={{
-                  background: voiceConnected ? 'rgba(16,185,129,0.2)' : 'rgba(245,158,11,0.2)',
+                  background: voiceConnected ? 'rgba(16,185,129,0.22)' : 'rgba(245,158,11,0.2)',
                   color: voiceConnected ? '#34d399' : '#fbbf24',
                 }}
               >
-                {voiceConnected ? '● Live' : '○ Audio...'}
+                {voiceConnected ? '● Live' : '○ Off'}
               </span>
             </div>
             <div className="lvr-room-sub">
-              <span>ID: {room.room_code}</span>
-              <span>· {members.filter((m) => !m.is_banned).length} members</span>
+              <span>ID:{room.room_code}</span>
+              <span>· {members.filter((m) => !m.is_banned).length}</span>
               <div className="lvr-mini-xp"><div style={{ width: `${xpPct}%`, background: theme.accent }} /></div>
             </div>
           </div>
@@ -439,7 +518,7 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
         <div className="lvr-top-actions">
           <button
             className={`lvr-icon-btn ${speakerMuted ? 'lvr-danger' : ''}`}
-            title={speakerMuted ? 'Unmute Room Audio' : 'Mute Room Audio'}
+            title={speakerMuted ? 'Unmute Audio' : 'Mute Audio'}
             onClick={handleToggleSpeaker}
           >
             {speakerMuted ? '🔇' : '🔊'}
@@ -450,41 +529,24 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
             onClick={async () => {
               if (!user) return;
               const next = await toggleFollowRoom(room.id, user.id, isFollowing);
-              showToast(next ? 'Following room' : 'Unfollowed room');
-              loadRoom();
+              showToast(next ? 'Following room' : 'Unfollowed');
+              refreshRoom();
             }}
           >
             {isFollowing ? '★' : '☆'}
           </button>
-          <button
-            className={`lvr-icon-btn ${isFavourite ? 'active' : ''}`}
-            title="Favourite Room"
-            onClick={async () => {
-              if (!user) return;
-              const next = await toggleFavouriteRoom(room.id, user.id, isFavourite);
-              showToast(next ? 'Added to favourites' : 'Removed from favourites');
-              loadRoom();
-            }}
-          >
-            {isFavourite ? '♥' : '♡'}
-          </button>
-          <button className="lvr-icon-btn" title="Share Room Link" onClick={handleShare}>⤴</button>
-          <button className="lvr-icon-btn" title="Room Management Hub" onClick={() => setShowHub(true)}>⚙</button>
+          <button className="lvr-icon-btn" title="Share Link" onClick={handleShare}>⤴</button>
+          <button className="lvr-icon-btn" title="Room Settings" onClick={() => setShowHub(true)}>⚙</button>
           <button className="lvr-icon-btn lvr-danger" title="Leave Room" onClick={handleLeaveRoom}>✕</button>
         </div>
       </header>
 
       {/* ANNOUNCEMENT & LOCKDOWN BANNERS */}
       <div className="lvr-banners">
-        {room.announcement && (
-          <div className="lvr-announcement">📢 {room.announcement}</div>
-        )}
+        {room.announcement && <div className="lvr-announcement">📢 {room.announcement}</div>}
         {(room.is_locked || room.mic_lockdown || room.chat_lockdown) && (
           <div className="lvr-lock-banner">
-            🔒 Active Lockdowns:{' '}
-            {[room.is_locked && 'Entry', room.mic_lockdown && 'Mic Stage', room.chat_lockdown && 'Chat']
-              .filter(Boolean)
-              .join(' · ')}
+            🔒 Lockdowns: {[room.is_locked && 'Entry', room.mic_lockdown && 'Mic', room.chat_lockdown && 'Chat'].filter(Boolean).join(' · ')}
           </div>
         )}
         {pinnedMsg && (
@@ -502,9 +564,7 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
           const occupantMember = seat.user_id ? members.find((m) => m.user_id === seat.user_id) : null;
           const roleColor = ROLE_META[occupantMember?.role]?.color || '#64748b';
           const isUnmutedOnSeat = Boolean(seat.user_id && !seat.is_muted);
-          const isTalkingNow = Boolean(
-            isUnmutedOnSeat && activeSpeakerIds.includes(String(seat.user_id))
-          );
+          const isTalkingNow = Boolean(isUnmutedOnSeat && activeSpeakerIds.includes(String(seat.user_id)));
 
           return (
             <button
@@ -512,7 +572,7 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
               className={`lvr-seat ${isUnmutedOnSeat ? 'speaking' : ''} ${isTalkingNow ? 'talking' : ''} ${seat.is_locked ? 'locked' : ''}`}
               onClick={() => setSelectedSeat(seat)}
             >
-              <div className="lvr-seat-circle" style={{ borderColor: seat.user_id ? roleColor : 'rgba(255,255,255,0.16)' }}>
+              <div className="lvr-seat-circle" style={{ borderColor: seat.user_id ? roleColor : 'rgba(255,255,255,0.18)' }}>
                 {seat.user_id ? (
                   occupantAvatar ? (
                     <img src={occupantAvatar} alt={occupantName} className="lvr-avatar-img" />
@@ -527,23 +587,32 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
                 {seat.user_id && seat.is_muted && <span className="lvr-mute-dot">🔇</span>}
               </div>
               <div className="lvr-seat-label">
-                {occupantName || (seat.is_locked ? `Locked #${seat.seat_number}` : `Seat ${seat.seat_number}`)}
+                {occupantName || (seat.is_locked ? `Locked` : `Seat ${seat.seat_number}`)}
               </div>
             </button>
           );
         })}
       </section>
 
-      {/* LIVE CHAT FEED */}
-      <section className="lvr-chat">
+      {/* LIVE CHAT FEED (ONLY THIS SECTION SCROLLS) */}
+      <section className="lvr-chat" ref={chatScrollRef}>
         {messages.length === 0 && (
           <div className="lvr-sys-msg">{room.welcome_message || 'Welcome to the room! Say hello.'}</div>
         )}
         {messages.map((msg) => {
           if (msg.message_type === 'level_up' || msg.message_type === 'system') {
+            return <div key={msg.id} className="lvr-sys-msg">✨ {msg.content}</div>;
+          }
+
+          if (msg.message_type === 'gift') {
+            const senderName = resolveProfileName(profilesMap[msg.user_id], msg.user_id);
             return (
-              <div key={msg.id} className="lvr-sys-msg">
-                ✨ {msg.content}
+              <div key={msg.id} className="lvr-gift-msg">
+                <span>{msg.metadata?.gift_emoji || '🎁'}</span>
+                <span>
+                  <strong>{senderName}</strong> {msg.content}{' '}
+                  {msg.metadata?.cost ? `(🪙 ${Number(msg.metadata.cost).toLocaleString()})` : ''}
+                </span>
               </div>
             );
           }
@@ -577,22 +646,19 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
             </div>
           );
         })}
-        <div ref={chatEndRef} />
       </section>
 
-      {/* QUICK EMOJIS & BOTTOM NAVIGATION */}
+      {/* BOTTOM ACTION BAR (ALWAYS LOCKED VISIBLE) */}
       <footer className="lvr-footer">
         <div className="lvr-emoji-bar">
           {QUICK_EMOJIS.map((em) => (
             <button key={em} onClick={() => handleSendChat(null, em)}>{em}</button>
           ))}
-          <span className="lvr-next-pill" title="Coming in Phase 2">🎁 Gifts · Phase 2</span>
-          <span className="lvr-next-pill" title="Coming in Phase 3">🎲 Games · Phase 3</span>
         </div>
 
         {replyTarget && (
           <div className="lvr-reply-bar">
-            <span>Replying to: {replyTarget.content.slice(0, 40)}</span>
+            <span className="lvr-truncate">Replying to: {replyTarget.content.slice(0, 36)}</span>
             <button onClick={() => setReplyTarget(null)}>✕</button>
           </div>
         )}
@@ -601,9 +667,18 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
           <input
             value={chatInput}
             onChange={(e) => setChatInput(e.target.value)}
-            placeholder={room.chat_lockdown ? 'Chat lockdown active...' : 'Send a message...'}
+            placeholder={room.chat_lockdown ? 'Chat locked...' : 'Say something...'}
           />
           <button type="submit" className="lvr-btn-primary">Send</button>
+
+          <button
+            type="button"
+            className="lvr-icon-btn lvr-gift-btn"
+            title="Send Gift"
+            onClick={() => setShowGifts(true)}
+          >
+            🎁
+          </button>
 
           {mySeat ? (
             <button
@@ -625,14 +700,14 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
             </button>
           )}
 
-          {canApproveMic && (
+          {canApproveMic && micRequests.length > 0 && (
             <button
               type="button"
-              className="lvr-icon-btn"
-              title="Mic Requests Queue"
+              className="lvr-icon-btn active"
+              title="Mic Requests"
               onClick={() => setShowRequests(true)}
             >
-              📋{micRequests.length > 0 ? ` ${micRequests.length}` : ''}
+              📋{micRequests.length}
             </button>
           )}
 
@@ -646,6 +721,55 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
           </button>
         </form>
       </footer>
+
+      {/* GIFT DRAWER */}
+      {showGifts && (
+        <div className="lvr-modal-backdrop" onClick={() => setShowGifts(false)}>
+          <div className="lvr-sheet" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <div>
+                <h4 style={{ margin: 0 }}>Send a Gift</h4>
+                <div style={{ fontSize: 12, color: '#fbbf24' }}>🪙 Balance: {myCoins.toLocaleString()} coins</div>
+              </div>
+              <button className="lvr-icon-btn" onClick={() => setShowGifts(false)}>✕</button>
+            </div>
+
+            <div className="lvr-gift-targets">
+              <button
+                className={`lvr-pill-btn ${giftTargetId === '' ? 'active' : ''}`}
+                onClick={() => setGiftTargetId('')}
+              >
+                Whole Room
+              </button>
+              {seatedUsers.map((s) => (
+                <button
+                  key={s.seat_number}
+                  className={`lvr-pill-btn ${giftTargetId === s.user_id ? 'active' : ''}`}
+                  onClick={() => setGiftTargetId(s.user_id)}
+                >
+                  #{s.seat_number} {resolveProfileName(profilesMap[s.user_id], s.user_id)}
+                </button>
+              ))}
+            </div>
+
+            <div className="lvr-gift-grid">
+              {GIFT_CATALOG.map((g) => (
+                <button
+                  key={g.id}
+                  className="lvr-gift-card"
+                  disabled={sendingGiftId === g.id}
+                  onClick={() => handleSendGift(g)}
+                >
+                  <div style={{ fontSize: 28 }}>{g.emoji}</div>
+                  <div style={{ fontWeight: 700, fontSize: 12 }}>{g.name}</div>
+                  <div style={{ fontSize: 11, color: '#fbbf24' }}>🪙 {g.cost.toLocaleString()}</div>
+                  {g.fullscreen && <span className="lvr-aura-tag">AURA FX</span>}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* SEAT ACTION SHEET */}
       {selectedSeat && (
@@ -668,6 +792,18 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
               {!selectedSeat.user_id && selectedSeat.is_locked && (
                 <button className="lvr-btn-primary" onClick={() => handleRequestMic(selectedSeat.seat_number)}>
                   Request Mic for Seat #{selectedSeat.seat_number}
+                </button>
+              )}
+              {selectedSeat.user_id && selectedSeat.user_id !== user?.id && (
+                <button
+                  className="lvr-btn-primary"
+                  onClick={() => {
+                    setGiftTargetId(selectedSeat.user_id);
+                    setSelectedSeat(null);
+                    setShowGifts(true);
+                  }}
+                >
+                  🎁 Send Gift to {resolveProfileName(profilesMap[selectedSeat.user_id], selectedSeat.user_id)}
                 </button>
               )}
               {selectedSeat.user_id === user?.id && (
@@ -715,7 +851,7 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
         <div className="lvr-modal-backdrop" onClick={() => setShowRequests(false)}>
           <div className="lvr-sheet" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 10 }}>
-              <h4 style={{ margin: 0 }}>Mic Request Queue ({micRequests.length})</h4>
+              <h4 style={{ margin: 0 }}>Mic Requests ({micRequests.length})</h4>
               <button className="lvr-icon-btn" onClick={() => setShowRequests(false)}>✕</button>
             </div>
             {micRequests.length === 0 && <div className="lvr-note">No pending mic requests.</div>}
@@ -724,8 +860,7 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
                 <div key={req.id} className="lvr-member-row">
                   <div>
                     <strong>{resolveProfileName(profilesMap[req.user_id], req.user_id)}</strong>
-                    {req.is_priority && <span className="lvr-badge" style={{ background: '#eab308', color: '#000', marginLeft: 6 }}>VIP Priority</span>}
-                    {req.preferred_seat && <div style={{ fontSize: 11, color: '#94a3b8' }}>Requested Seat #{req.preferred_seat}</div>}
+                    {req.is_priority && <span className="lvr-badge" style={{ background: '#eab308', color: '#000', marginLeft: 6 }}>VIP</span>}
                   </div>
                   <div className="lvr-row-actions">
                     <button
@@ -733,8 +868,8 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
                       onClick={async () => {
                         try {
                           await handleMicRequest(req.id, 'approved');
-                          showToast('Approved & placed on seat');
-                          loadRoom();
+                          showToast('Approved');
+                          refreshRoom();
                         } catch (err) {
                           showToast(err.message, true);
                         }
@@ -746,8 +881,8 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
                       className="lvr-btn-sm lvr-danger"
                       onClick={async () => {
                         await handleMicRequest(req.id, 'rejected');
-                        showToast('Request rejected');
-                        loadRoom();
+                        showToast('Rejected');
+                        refreshRoom();
                       }}
                     >
                       Reject
@@ -768,7 +903,7 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
               <h4 style={{ margin: 0 }}>Room Members ({members.length})</h4>
               <button className="lvr-icon-btn" onClick={() => setShowMembers(false)}>✕</button>
             </div>
-            <div className="lvr-list" style={{ maxHeight: 340, overflowY: 'auto' }}>
+            <div className="lvr-list" style={{ maxHeight: 320, overflowY: 'auto' }}>
               {members.map((m) => (
                 <div key={m.user_id} className="lvr-member-row">
                   <div>
@@ -799,7 +934,7 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
           auditLogs={auditLogs}
           profilesMap={profilesMap}
           onClose={() => setShowHub(false)}
-          onRefresh={loadRoom}
+          onRefresh={refreshRoom}
           onToast={showToast}
         />
       )}
@@ -808,61 +943,78 @@ export default function VoiceRoom({ roomId: propRoomId, room: propRoom, onBack, 
 }
 
 const SCOPED_CSS = `
-.lvr-shell { min-height: 100vh; display: flex; flex-direction: column; color: #f8fafc; font-family: system-ui, -apple-system, sans-serif; position: relative; }
+.lvr-shell { position: fixed; inset: 0; width: 100%; height: 100dvh; max-height: 100dvh; overflow: hidden; display: flex; flex-direction: column; color: #f8fafc; font-family: system-ui, -apple-system, sans-serif; z-index: 50; box-sizing: border-box; }
+.lvr-shell * { box-sizing: border-box; }
+.lvr-truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lvr-lobby { max-width: 560px; margin: 0 auto; width: 100%; }
-.lvr-topbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 14px; background: rgba(15,23,42,0.7); backdrop-filter: blur(12px); border-bottom: 1px solid rgba(255,255,255,0.08); }
-.lvr-room-id-block { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.lvr-room-avatar { width: 42px; height: 42px; border-radius: 14px; border: 2px solid #8b5cf6; background: rgba(255,255,255,0.08); display: grid; place-items: center; font-weight: 700; flex-shrink: 0; }
-.lvr-room-title { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.lvr-voice-pill { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 99px; flex-shrink: 0; }
-.lvr-room-sub { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #94a3b8; margin-top: 2px; }
-.lvr-mini-xp { width: 54px; height: 5px; background: rgba(255,255,255,0.12); border-radius: 99px; overflow: hidden; }
+.lvr-topbar { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 10px 12px; background: rgba(15,23,42,0.82); backdrop-filter: blur(12px); border-bottom: 1px solid rgba(255,255,255,0.08); }
+.lvr-room-id-block { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+.lvr-room-avatar { width: 36px; height: 36px; border-radius: 12px; border: 2px solid #8b5cf6; background: rgba(255,255,255,0.08); display: grid; place-items: center; font-weight: 700; font-size: 13px; flex-shrink: 0; }
+.lvr-room-title { display: flex; align-items: center; gap: 5px; font-weight: 700; font-size: 14px; min-width: 0; }
+.lvr-voice-pill { font-size: 9px; font-weight: 700; padding: 2px 5px; border-radius: 99px; flex-shrink: 0; }
+.lvr-room-sub { display: flex; align-items: center; gap: 5px; font-size: 10px; color: #94a3b8; margin-top: 2px; }
+.lvr-mini-xp { width: 42px; height: 4px; background: rgba(255,255,255,0.12); border-radius: 99px; overflow: hidden; flex-shrink: 0; }
 .lvr-mini-xp > div { height: 100%; transition: width 0.3s ease; }
-.lvr-top-actions { display: flex; gap: 6px; flex-shrink: 0; }
-.lvr-icon-btn { background: rgba(255,255,255,0.08); color: #f8fafc; border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; padding: 7px 10px; cursor: pointer; font-size: 13px; }
+.lvr-top-actions { display: flex; gap: 4px; flex-shrink: 0; }
+.lvr-icon-btn { background: rgba(255,255,255,0.09); color: #f8fafc; border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; padding: 6px 8px; cursor: pointer; font-size: 13px; line-height: 1; flex-shrink: 0; }
 .lvr-icon-btn.active { background: #8b5cf6; border-color: #a78bfa; }
-.lvr-banners { padding: 6px 14px 0; display: flex; flex-direction: column; gap: 5px; }
-.lvr-announcement { background: rgba(139,92,246,0.18); border: 1px solid rgba(139,92,246,0.35); padding: 6px 10px; border-radius: 10px; font-size: 12px; }
-.lvr-lock-banner { background: rgba(239,68,68,0.2); border: 1px solid rgba(239,68,68,0.45); padding: 6px 10px; border-radius: 10px; font-size: 12px; color: #fecaca; }
-.lvr-pinned { background: rgba(245,158,11,0.16); border: 1px solid rgba(245,158,11,0.35); padding: 6px 10px; border-radius: 10px; font-size: 12px; }
-.lvr-stage { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; padding: 14px; max-width: 720px; width: 100%; margin: 0 auto; box-sizing: border-box; }
-.lvr-seat { background: transparent; border: none; color: inherit; display: flex; flex-direction: column; align-items: center; gap: 6px; cursor: pointer; padding: 4px; }
-.lvr-seat-circle { width: 64px; height: 64px; border-radius: 50%; border: 2px solid rgba(255,255,255,0.18); background: rgba(15,23,42,0.65); display: grid; place-items: center; font-weight: 700; font-size: 18px; position: relative; overflow: visible; transition: transform 0.15s ease, box-shadow 0.2s ease; }
-.lvr-seat.speaking .lvr-seat-circle { box-shadow: 0 0 0 3px rgba(139,92,246,0.28); }
-.lvr-seat.talking .lvr-seat-circle { box-shadow: 0 0 0 4px rgba(52,211,153,0.75), 0 0 18px rgba(52,211,153,0.6); animation: lvrPulse 1s ease-in-out infinite; }
+.lvr-gift-btn { background: linear-gradient(135deg, #ec4899, #f59e0b) !important; border: none !important; }
+.lvr-banners { flex-shrink: 0; padding: 5px 12px 0; display: flex; flex-direction: column; gap: 4px; }
+.lvr-announcement { background: rgba(139,92,246,0.18); border: 1px solid rgba(139,92,246,0.35); padding: 5px 9px; border-radius: 9px; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lvr-lock-banner { background: rgba(239,68,68,0.2); border: 1px solid rgba(239,68,68,0.45); padding: 4px 9px; border-radius: 9px; font-size: 11px; color: #fecaca; }
+.lvr-pinned { background: rgba(245,158,11,0.16); border: 1px solid rgba(245,158,11,0.35); padding: 4px 9px; border-radius: 9px; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lvr-stage { flex-shrink: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px 6px; padding: 10px 10px 6px; max-width: 680px; width: 100%; margin: 0 auto; }
+.lvr-seat { background: transparent; border: none; color: inherit; display: flex; flex-direction: column; align-items: center; gap: 4px; cursor: pointer; padding: 2px; min-width: 0; }
+.lvr-seat-circle { width: 54px; height: 54px; border-radius: 50%; border: 2px solid rgba(255,255,255,0.18); background: rgba(15,23,42,0.65); display: grid; place-items: center; font-weight: 700; font-size: 15px; position: relative; transition: transform 0.15s ease, box-shadow 0.2s ease; }
+.lvr-seat.speaking .lvr-seat-circle { box-shadow: 0 0 0 3px rgba(139,92,246,0.32); }
+.lvr-seat.talking .lvr-seat-circle { box-shadow: 0 0 0 4px rgba(52,211,153,0.8), 0 0 16px rgba(52,211,153,0.65); animation: lvrPulse 1s ease-in-out infinite; }
 @keyframes lvrPulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.06); } }
-.lvr-seat:hover .lvr-seat-circle { transform: translateY(-2px); }
 .lvr-avatar-img { width: 100%; height: 100%; object-fit: cover; border-radius: 50%; }
-.lvr-mute-dot { position: absolute; bottom: -2px; right: -2px; background: #ef4444; border-radius: 50%; font-size: 11px; padding: 2px 4px; }
-.lvr-seat-label { font-size: 11px; color: #e2e8f0; max-width: 78px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.lvr-chat { flex: 1; overflow-y: auto; padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; max-width: 720px; width: 100%; margin: 0 auto; box-sizing: border-box; }
-.lvr-msg { background: rgba(15,23,42,0.58); border: 1px solid rgba(255,255,255,0.06); border-radius: 12px; padding: 8px 10px; }
-.lvr-msg-head { display: flex; align-items: center; gap: 6px; font-size: 12px; margin-bottom: 3px; flex-wrap: wrap; }
+.lvr-mute-dot { position: absolute; bottom: -2px; right: -2px; background: #ef4444; border-radius: 50%; font-size: 10px; padding: 2px 3px; line-height: 1; }
+.lvr-seat-label { font-size: 11px; color: #e2e8f0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lvr-chat { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px; display: flex; flex-direction: column; gap: 7px; max-width: 680px; width: 100%; margin: 0 auto; -webkit-overflow-scrolling: touch; }
+.lvr-msg { background: rgba(15,23,42,0.6); border: 1px solid rgba(255,255,255,0.06); border-radius: 11px; padding: 7px 10px; }
+.lvr-msg-head { display: flex; align-items: center; gap: 5px; font-size: 11px; margin-bottom: 2px; flex-wrap: wrap; }
 .lvr-msg-tools { margin-left: auto; display: flex; gap: 6px; }
 .lvr-msg-tools button { background: none; border: none; color: #94a3b8; font-size: 11px; cursor: pointer; padding: 0; }
 .lvr-msg-body { font-size: 13px; color: #f1f5f9; word-break: break-word; }
-.lvr-reply-quote { font-size: 11px; color: #94a3b8; border-left: 2px solid #8b5cf6; padding-left: 6px; margin-bottom: 4px; }
-.lvr-sys-msg { text-align: center; font-size: 12px; color: #cbd5e1; background: rgba(255,255,255,0.06); padding: 6px 10px; border-radius: 99px; align-self: center; }
-.lvr-footer { background: rgba(15,23,42,0.86); backdrop-filter: blur(12px); border-top: 1px solid rgba(255,255,255,0.08); padding: 8px 12px 12px; }
-.lvr-emoji-bar { display: flex; gap: 6px; align-items: center; overflow-x: auto; padding-bottom: 8px; max-width: 720px; margin: 0 auto; }
-.lvr-emoji-bar button { background: rgba(255,255,255,0.08); border: none; border-radius: 8px; padding: 4px 8px; cursor: pointer; font-size: 14px; }
-.lvr-next-pill { margin-left: 4px; font-size: 11px; color: #94a3b8; background: rgba(255,255,255,0.05); border: 1px dashed rgba(255,255,255,0.16); padding: 3px 8px; border-radius: 99px; white-space: nowrap; }
-.lvr-reply-bar { display: flex; justify-content: space-between; font-size: 12px; color: #cbd5e1; background: rgba(139,92,246,0.2); padding: 4px 10px; border-radius: 8px; max-width: 720px; margin: 0 auto 6px; }
+.lvr-reply-quote { font-size: 11px; color: #94a3b8; border-left: 2px solid #8b5cf6; padding-left: 6px; margin-bottom: 3px; }
+.lvr-sys-msg { text-align: center; font-size: 11px; color: #cbd5e1; background: rgba(255,255,255,0.07); padding: 5px 10px; border-radius: 99px; align-self: center; }
+.lvr-gift-msg { display: flex; align-items: center; gap: 6px; font-size: 12px; background: linear-gradient(90deg, rgba(236,72,153,0.22), rgba(245,158,11,0.18)); border: 1px solid rgba(245,158,11,0.4); padding: 7px 10px; border-radius: 11px; }
+.lvr-gift-fx { position: fixed; left: 50%; transform: translateX(-50%); z-index: 85; pointer-events: none; text-align: center; animation: lvrGiftPop 0.4s ease-out; }
+.lvr-gift-fx.banner { top: 68px; background: linear-gradient(135deg, rgba(139,92,246,0.95), rgba(236,72,153,0.95)); padding: 10px 20px; border-radius: 18px; box-shadow: 0 12px 32px rgba(0,0,0,0.55); }
+.lvr-gift-fx.fullscreen { inset: 0; left: 0; transform: none; display: flex; flex-direction: column; align-items: center; justify-content: center; background: radial-gradient(circle, rgba(139,92,246,0.88) 0%, rgba(15,23,42,0.82) 70%); backdrop-filter: blur(6px); }
+.lvr-gift-fx-emoji { font-size: 72px; line-height: 1.1; filter: drop-shadow(0 0 24px rgba(245,158,11,0.85)); animation: lvrPulse 0.9s ease-in-out infinite; }
+.lvr-gift-fx.banner .lvr-gift-fx-emoji { font-size: 36px; }
+.lvr-gift-fx-title { font-weight: 800; font-size: 16px; margin-top: 6px; }
+.lvr-gift-fx-sub { font-size: 13px; color: #fde68a; font-weight: 700; margin-top: 2px; }
+@keyframes lvrGiftPop { from { opacity: 0; transform: translate(-50%, -14px) scale(0.9); } to { opacity: 1; transform: translate(-50%, 0) scale(1); } }
+.lvr-footer { flex-shrink: 0; background: rgba(15,23,42,0.9); backdrop-filter: blur(12px); border-top: 1px solid rgba(255,255,255,0.08); padding: 6px 10px calc(10px + env(safe-area-inset-bottom, 0px)); }
+.lvr-emoji-bar { display: flex; gap: 5px; align-items: center; overflow-x: auto; padding-bottom: 6px; max-width: 680px; margin: 0 auto; scrollbar-width: none; }
+.lvr-emoji-bar button { background: rgba(255,255,255,0.08); border: none; border-radius: 8px; padding: 4px 8px; cursor: pointer; font-size: 14px; flex-shrink: 0; }
+.lvr-reply-bar { display: flex; justify-content: space-between; font-size: 11px; color: #cbd5e1; background: rgba(139,92,246,0.22); padding: 4px 9px; border-radius: 8px; max-width: 680px; margin: 0 auto 5px; }
 .lvr-reply-bar button { background: none; border: none; color: #fff; cursor: pointer; }
-.lvr-input-row { display: flex; gap: 6px; max-width: 720px; margin: 0 auto; }
-.lvr-input-row input { flex: 1; background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14); color: #fff; border-radius: 10px; padding: 9px 12px; font-size: 14px; min-width: 0; }
-.lvr-badge { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 99px; color: #fff; text-transform: uppercase; letter-spacing: 0.03em; }
-.lvr-btn-primary { background: linear-gradient(135deg, #8b5cf6, #6366f1); color: #fff; border: none; border-radius: 10px; padding: 9px 14px; font-weight: 600; cursor: pointer; }
-.lvr-btn-sm { background: rgba(255,255,255,0.1); color: #f8fafc; border: 1px solid rgba(255,255,255,0.14); border-radius: 8px; padding: 6px 10px; font-size: 12px; cursor: pointer; }
+.lvr-input-row { display: flex; gap: 5px; align-items: center; max-width: 680px; margin: 0 auto; }
+.lvr-input-row input { flex: 1; background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14); color: #fff; border-radius: 10px; padding: 8px 10px; font-size: 13px; min-width: 0; }
+.lvr-badge { font-size: 9px; font-weight: 700; padding: 2px 5px; border-radius: 99px; color: #fff; text-transform: uppercase; flex-shrink: 0; }
+.lvr-btn-primary { background: linear-gradient(135deg, #8b5cf6, #6366f1); color: #fff; border: none; border-radius: 10px; padding: 8px 12px; font-weight: 600; font-size: 13px; cursor: pointer; flex-shrink: 0; }
+.lvr-btn-sm { background: rgba(255,255,255,0.1); color: #f8fafc; border: 1px solid rgba(255,255,255,0.14); border-radius: 8px; padding: 7px 10px; font-size: 12px; cursor: pointer; }
 .lvr-danger { background: rgba(239,68,68,0.25) !important; border-color: rgba(239,68,68,0.5) !important; color: #fecaca !important; }
-.lvr-modal-backdrop { position: fixed; inset: 0; background: rgba(2,6,23,0.72); display: flex; align-items: flex-end; justify-content: center; z-index: 60; padding: 12px; }
-.lvr-modal, .lvr-sheet { background: #0f172a; border: 1px solid rgba(255,255,255,0.12); border-radius: 18px; width: 100%; max-width: 560px; max-height: 86vh; display: flex; flex-direction: column; overflow: hidden; }
-.lvr-sheet { padding: 16px; }
-.lvr-modal-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; border-bottom: 1px solid rgba(255,255,255,0.08); }
-.lvr-tabs { display: flex; gap: 6px; overflow-x: auto; padding: 10px 16px; border-bottom: 1px solid rgba(255,255,255,0.08); }
-.lvr-tabs button { background: rgba(255,255,255,0.06); color: #cbd5e1; border: none; border-radius: 8px; padding: 6px 11px; font-size: 12px; cursor: pointer; white-space: nowrap; }
+.lvr-gift-targets { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 10px; }
+.lvr-pill-btn { background: rgba(255,255,255,0.08); color: #cbd5e1; border: 1px solid rgba(255,255,255,0.12); border-radius: 99px; padding: 5px 10px; font-size: 11px; white-space: nowrap; cursor: pointer; }
+.lvr-pill-btn.active { background: #8b5cf6; color: #fff; border-color: #a78bfa; font-weight: 700; }
+.lvr-gift-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; max-height: 46vh; overflow-y: auto; }
+.lvr-gift-card { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1); border-radius: 12px; padding: 9px 4px; color: #fff; display: flex; flex-direction: column; align-items: center; gap: 3px; cursor: pointer; position: relative; }
+.lvr-gift-card:active { transform: scale(0.96); }
+.lvr-aura-tag { font-size: 8px; font-weight: 800; background: #ec4899; color: #fff; padding: 1px 5px; border-radius: 99px; margin-top: 2px; }
+.lvr-modal-backdrop { position: fixed; inset: 0; background: rgba(2,6,23,0.75); display: flex; align-items: flex-end; justify-content: center; z-index: 70; padding: 10px; }
+.lvr-modal, .lvr-sheet { background: #0f172a; border: 1px solid rgba(255,255,255,0.12); border-radius: 18px; width: 100%; max-width: 560px; max-height: 85dvh; display: flex; flex-direction: column; overflow: hidden; }
+.lvr-sheet { padding: 14px; }
+.lvr-modal-header { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px; border-bottom: 1px solid rgba(255,255,255,0.08); }
+.lvr-tabs { display: flex; gap: 6px; overflow-x: auto; padding: 8px 14px; border-bottom: 1px solid rgba(255,255,255,0.08); }
+.lvr-tabs button { background: rgba(255,255,255,0.06); color: #cbd5e1; border: none; border-radius: 8px; padding: 6px 10px; font-size: 12px; cursor: pointer; white-space: nowrap; }
 .lvr-tabs button.active { background: #8b5cf6; color: #fff; font-weight: 600; }
-.lvr-modal-body { padding: 16px; overflow-y: auto; }
+.lvr-modal-body { padding: 14px; overflow-y: auto; }
 .lvr-form { display: flex; flex-direction: column; gap: 10px; }
 .lvr-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #cbd5e1; }
 .lvr-form input, .lvr-form select, .lvr-form textarea, .lvr-member-row select { background: #1e293b; border: 1px solid rgba(255,255,255,0.14); color: #f8fafc; border-radius: 8px; padding: 8px 10px; font-size: 13px; }
@@ -875,13 +1027,13 @@ const SCOPED_CSS = `
 .lvr-checkbox-row { display: flex !important; flex-direction: row !important; align-items: center; gap: 8px; font-size: 13px; color: #e2e8f0; cursor: pointer; }
 .lvr-xp-bar { height: 8px; background: rgba(255,255,255,0.12); border-radius: 99px; overflow: hidden; }
 .lvr-xp-fill { height: 100%; background: linear-gradient(90deg, #8b5cf6, #ec4899); }
-.lvr-level-list { display: flex; flex-direction: column; gap: 6px; max-height: 300px; overflow-y: auto; }
+.lvr-level-list { display: flex; flex-direction: column; gap: 6px; max-height: 280px; overflow-y: auto; }
 .lvr-level-row { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 8px; background: rgba(255,255,255,0.03); font-size: 13px; opacity: 0.7; }
 .lvr-level-row.unlocked { opacity: 1; background: rgba(139,92,246,0.14); border: 1px solid rgba(139,92,246,0.3); }
 .lvr-audit-row { background: rgba(255,255,255,0.04); border-radius: 8px; padding: 8px 10px; font-size: 12px; }
 .lvr-note { font-size: 12px; color: #94a3b8; background: rgba(255,255,255,0.05); padding: 10px; border-radius: 10px; }
-.lvr-toast { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); background: #10b981; color: #052e16; font-weight: 700; padding: 8px 14px; border-radius: 99px; font-size: 13px; z-index: 90; box-shadow: 0 8px 24px rgba(0,0,0,0.4); }
+.lvr-toast { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); background: #10b981; color: #052e16; font-weight: 700; padding: 7px 14px; border-radius: 99px; font-size: 12px; z-index: 95; box-shadow: 0 8px 24px rgba(0,0,0,0.4); max-width: 90vw; text-align: center; }
 .lvr-toast.err { background: #ef4444; color: #fff; }
-.lvr-levelup-banner { position: fixed; top: 56px; left: 50%; transform: translateX(-50%); background: linear-gradient(90deg, #f59e0b, #ec4899); color: #fff; font-weight: 800; padding: 10px 18px; border-radius: 99px; z-index: 90; box-shadow: 0 10px 30px rgba(0,0,0,0.45); }
-@media (min-width: 640px) { .lvr-modal-backdrop { align-items: center; } }
+.lvr-levelup-banner { position: fixed; top: 54px; left: 50%; transform: translateX(-50%); background: linear-gradient(90deg, #f59e0b, #ec4899); color: #fff; font-weight: 800; padding: 9px 16px; border-radius: 99px; font-size: 13px; z-index: 95; }
+@media (min-width: 640px) { .lvr-modal-backdrop { align-items: center; } .lvr-seat-circle { width: 62px; height: 62px; } }
 `;
